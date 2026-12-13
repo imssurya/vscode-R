@@ -14,13 +14,8 @@ export const INSPECTION_METHODS = [
     'workspace',
     'workspace_children',
     'workspace_view',
-    'listview_navigate',
-    'listview_view',
     'hover',
     'completion',
-    'dataview_init',
-    'dataview_page',
-    'dataview_dispose',
 ] as const;
 /** Inspection methods that are not published to arf and always use the sess socket. */
 export const SOCKET_INSPECTION_METHODS = [
@@ -31,6 +26,11 @@ export const SOCKET_INSPECTION_METHODS = [
 export type InspectionMethod =
     | (typeof INSPECTION_METHODS)[number]
     | (typeof SOCKET_INSPECTION_METHODS)[number];
+/** Inspections that can open a jdv viewer at R's current route. */
+export const VIEWER_OPENING_METHODS: ReadonlySet<InspectionMethod> = new Set([
+    'workspace_view',
+    'jdv_open_viewer',
+]);
 export interface InspectionRequest {
     method: InspectionMethod;
     params: Record<string, unknown>;
@@ -39,6 +39,13 @@ export interface InspectionRequest {
      * request when it passes. A request waits at most as long again to start.
      */
     timeout?: number;
+    /**
+     * Epoch milliseconds by which the request must have started. Set by the
+     * first layer that makes the request wait, so later waits count towards it.
+     */
+    startBy?: number;
+    /** Whether a viewer open that waited may still run, checked before it is sent. */
+    current?: () => boolean;
 }
 /** Live controls attached to a retained table or list never take an R expression. */
 export function isViewerInspection(request: InspectionRequest): boolean {
@@ -80,7 +87,7 @@ export type BackendEvent = (
     | { type: 'condition' | 'input' | 'display'; data: Record<string, unknown> }
     | { type: 'widget'; files: HtmlBundle }
     | { type: 'workspaceChanged' }
-    | { type: 'notification' | 'viewer'; method: string; params: Record<string, unknown> }
+    | { type: 'notification'; method: string; params: Record<string, unknown> }
     | { type: 'clientRequest'; id: string; method: string; params: unknown }
     | { type: 'clientRequestExpired'; id: string }
     | { type: 'external'; code: string; success: boolean }
@@ -89,6 +96,10 @@ export type BackendEvent = (
     | { type: 'unavailable'; message: string }
     | { type: 'exit'; code?: number | null; signal?: string | null }
 ) & { executionId?: string };
+
+export interface DispatchOptions {
+    signal?: AbortSignal;
+}
 
 export interface SessionBackend {
     readonly ownership: BackendOwnership;
@@ -100,7 +111,8 @@ export interface SessionBackend {
      * outcome. `signal` cancels the dispatch until the code is written, which
      * then rejects with {@link DispatchNotSentError}; it has no effect after.
      */
-    dispatch(submission: Submission, options?: { signal?: AbortSignal }): Promise<void>;
+    dispatch(submission: Submission, options?: DispatchOptions): Promise<void>;
+    setJdvRoute?(revision: number, address?: string): void;
     inspect(request: InspectionRequest): Promise<unknown>;
     replyInput(reply: InputReply): Promise<void>;
     replyClientRequest(id: string, reply: ClientReply): Promise<void>;

@@ -110,7 +110,7 @@ async function main() {
         format: 'cjs',
         platform: 'node',
         alias: { webr: path.resolve(__dirname, 'node_modules/webr/dist/webr.cjs') },
-        target: 'node18',
+        target: 'node22',
         outfile: 'dist/interactive-agent.js',
         sourcemap: !production,
         logLevel: 'info',

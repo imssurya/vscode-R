@@ -1,3 +1,25 @@
+local({
+  # The fallback dim() method records calls even if the row-count helper
+  # catches an error. The fixture needs no producer packages.
+  dim_calls <- 0L
+  method <- "dim.sess_test_lazy_source"
+  assign(
+    method,
+    function(x) {
+      dim_calls <<- dim_calls + 1L
+      stop("Dimensions require running the query")
+    },
+    envir = .GlobalEnv
+  )
+  on.exit(rm(list = method, envir = .GlobalEnv))
+
+  for (class_name in c("Dataset", "arrow_dplyr_query", "polars_lazy_frame")) {
+    source <- structure(list(), class = c(class_name, "sess_test_lazy_source"))
+    expect_null(sess:::.jdv_sequential_nrow(source))
+  }
+  expect_identical(dim_calls, 0L)
+})
+
 # View() uses jdv over a persistent connection to the viewer host when jdv is installed.
 if (!requireNamespace("jdv", quietly = TRUE)) {
   exit_file("jdv is not installed")
@@ -16,7 +38,6 @@ local({
   session_server <- NULL
   previous_plot_path <- runtime$latest_plot_path
   previous_interactive_connected <- runtime$interactive_connected
-  original_request_client <- ns$request_client
   pipe <- processx::conn_create_pipepair()
   host <- NULL
   on.exit(
@@ -29,9 +50,6 @@ local({
         if (.Platform$OS.type != "windows") unlink(endpoint)
       }
       jdv::jdv_disconnect()
-      unlockBinding("request_client", ns)
-      assign("request_client", original_request_client, envir = ns)
-      lockBinding("request_client", ns)
       runtime$con <- previous_con
       runtime$attach_jdv <- previous_attach_jdv
       runtime$latest_plot_path <- previous_plot_path
@@ -48,7 +66,6 @@ local({
   if (is.null(runtime$latest_plot_path)) {
     runtime$latest_plot_path <- tempfile(fileext = ".png")
   }
-  options(sess.dataviewer = NULL)
   sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
 
   set_address <- function(address) {
@@ -59,16 +76,12 @@ local({
     messages <- strsplit(processx::conn_read_chars(peer), "\n", fixed = TRUE)[[1L]]
     lapply(messages[nzchar(messages)], jsonlite::fromJSON, simplifyVector = FALSE)
   }
-  used_sess_viewer <- function(messages = read_messages()) {
-    any(vapply(messages, function(message) identical(message$method, "dataview"), logical(1L)))
-  }
-
   sample <- data.frame(x = c(2, 1, NA), y = c("b", "a", "c"))
 
   # Only sources with an inexpensive, known row count get a hint. Readers and
   # malformed counts remain unknown without consuming a stream.
-  table <- structure(sample, class = c("Table", class(sample)))
-  batch <- structure(sample, class = c("RecordBatch", class(sample)))
+  table <- structure(sample, class = c("Table", "ArrowTabular", class(sample)))
+  batch <- structure(sample, class = c("RecordBatch", "ArrowTabular", class(sample)))
   method_name <- "dim.polars_data_frame"
   had_method <- exists(method_name, envir = .GlobalEnv, inherits = FALSE)
   old_method <- if (had_method) get(method_name, envir = .GlobalEnv) else NULL
@@ -83,32 +96,24 @@ local({
     },
     add = TRUE
   )
-  expect_identical(sess:::.jdv_arrow_nrow(table), 3)
-  expect_identical(sess:::.jdv_arrow_nrow(batch), 3)
+  expect_identical(sess:::.jdv_sequential_nrow(table), 3)
+  expect_identical(sess:::.jdv_sequential_nrow(batch), 3)
   polars <- structure(list(height = 4), class = "polars_data_frame")
-  expect_identical(sess:::.jdv_arrow_nrow(polars), 4)
+  expect_identical(sess:::.jdv_sequential_nrow(polars), 4)
   for (invalid in list(NA_real_, Inf, -Inf, -1, 1.5, "3", 1 + 1i)) {
     polars <- structure(list(height = invalid), class = "polars_data_frame")
-    expect_null(sess:::.jdv_arrow_nrow(polars))
+    expect_null(sess:::.jdv_sequential_nrow(polars))
   }
-  expect_null(sess:::.jdv_arrow_nrow(structure(list(), class = "RecordBatchReader")))
+  expect_null(sess:::.jdv_sequential_nrow(structure(list(), class = "RecordBatchReader")))
   if (requireNamespace("arrow", quietly = TRUE)) {
-    expect_identical(sess:::.jdv_arrow_nrow(arrow::arrow_table(x = 1:3)), 3)
+    expect_identical(sess:::.jdv_sequential_nrow(arrow::arrow_table(x = 1:3)), 3)
   }
   if (requireNamespace("polars", quietly = TRUE)) {
-    expect_identical(sess:::.jdv_arrow_nrow(polars::pl$DataFrame(x = 1:3)), 3)
+    expect_identical(sess:::.jdv_sequential_nrow(polars::pl$DataFrame(x = 1:3)), 3)
   }
   if (requireNamespace("nanoarrow", quietly = TRUE)) {
-    expect_null(sess:::.jdv_arrow_nrow(nanoarrow::as_nanoarrow_array_stream(sample)))
+    expect_null(sess:::.jdv_sequential_nrow(nanoarrow::as_nanoarrow_array_stream(sample)))
   }
-
-  # The opt-out keeps the sess data viewer.
-  options(sess.dataviewer = "sess")
-  set_address("tcp://127.0.0.1:1")
-  expect_false(sess:::.jdv_connect())
-  utils::View(sample)
-  expect_true(used_sess_viewer())
-  options(sess.dataviewer = NULL)
 
   # Without a transport, or with an unreachable one, View() falls back and leaves jdv alone.
   set_address(NULL)
@@ -117,16 +122,14 @@ local({
   expect_false(sess:::.jdv_connect())
   expect_identical(jdv::jdv_connection()$state, "disconnected")
   expect_null(runtime$jdv_address)
-  utils::View(sample)
-  expect_true(used_sess_viewer())
+  expect_error(utils::View(sample), "jdv viewer")
 
   # An embedded session of another jdv user is never taken over.
   jdv::jdv_register(sample)
   expect_identical(jdv::jdv_connection()$state, "embedded")
   set_address("tcp://127.0.0.1:1")
   expect_false(sess:::.jdv_connect())
-  utils::View(sample)
-  expect_true(used_sess_viewer())
+  expect_error(utils::View(sample), "embedded viewer")
   expect_identical(jdv::jdv_connection()$state, "embedded")
   jdv::jdv_disconnect()
 
@@ -220,8 +223,7 @@ local({
     set_min_version("999.0.0")
     on.exit(set_min_version(supported_version))
     expect_false(sess:::.jdv_connect())
-    utils::View(sample)
-    expect_true(used_sess_viewer())
+    expect_error(utils::View(sample), "compatible jdv")
     expect_identical(jdv::jdv_connection()$state, "disconnected")
     expect_null(runtime$jdv_address)
   })
@@ -245,7 +247,6 @@ local({
     }
     expect_identical(length(reply), 1L)
     expect_true(isTRUE(reply[[1L]]$result))
-    expect_false(used_sess_viewer(messages))
   }
   # The first workspace view uses the address from attach.
   workspace_name <- basename(tempfile("jdv_workspace_"))
@@ -256,21 +257,16 @@ local({
   host_messages(2L)
   expect_identical(opens()[[1L]]$params$title, workspace_name)
 
-  # Navigating a legacy list to its table uses the same attach address.
-  options(sess.dataviewer = "sess")
-  legacy_list <- list(df = sample)
-  utils::View(legacy_list)
-  options(sess.dataviewer = NULL)
-  legacy_view <- Filter(function(message) identical(message$method, "dataview"), read_messages())
+  workspace_list <- paste0(workspace_name, "_list")
+  assign(workspace_list, list(df = sample), envir = .GlobalEnv)
+  on.exit(rm(list = workspace_list, envir = .GlobalEnv), add = TRUE)
   request_view(
-    "listview_navigate",
-    list(view_id = legacy_view[[1L]]$params$view_id, path = list(1L))
+    "workspace_view",
+    list(name = workspace_list, path = list(list(kind = "index", value = 1L, name = "df")))
   )
   host_messages(3L)
-  expect_identical(opens()[[2L]]$params$kind, "grid")
-
+  expect_identical(opens()[[2L]]$params$title, paste0(workspace_list, "$df"))
   utils::View(sample)
-  expect_false(used_sess_viewer())
   messages <- host_messages(4L)
   expect_identical(messages[[1L]]$method, "hello")
   expect_identical(messages[[1L]]$params$producer$name, "jdv")
@@ -334,7 +330,6 @@ local({
   tree <- opens()[[5L]]$params
   expect_identical(tree$kind, "tree")
   expect_identical(tree$title, "nested")
-  expect_false(used_sess_viewer())
 
   # Arrow data is a forward-only stream on the same connection.
   if (requireNamespace("nanoarrow", quietly = TRUE)) {
@@ -412,6 +407,26 @@ local({
     expect_identical(wait_generations("tracking", 2L, timeout = 0.5), 1L)
   }
 
+  # A Workspace root item follows its variable like View(<symbol>); a nested
+  # item stays fixed.
+  assign("workspace_tracking", data.frame(a = 1:3), envir = .GlobalEnv)
+  assign("workspace_nested", list(df = data.frame(a = 1:3)), envir = .GlobalEnv)
+  on.exit(rm(list = c("workspace_tracking", "workspace_nested"), envir = .GlobalEnv), add = TRUE)
+  request_view("workspace_view", list(name = "workspace_tracking"))
+  request_view(
+    "workspace_view",
+    list(name = "workspace_nested", path = list(list(kind = "index", value = 1L, name = "df")))
+  )
+  expect_identical(wait_generations("workspace_tracking", 1L), 1L)
+  expect_identical(wait_generations("workspace_nested$df", 1L), 1L)
+  assign("workspace_tracking", data.frame(a = 4:6), envir = .GlobalEnv)
+  assign("workspace_nested", list(df = data.frame(a = 4:6)), envir = .GlobalEnv)
+  expect_identical(
+    wait_generations("workspace_tracking", 2L, timeout = if (getRversion() >= "4.6.0") 5 else 0.5),
+    if (getRversion() >= "4.6.0") 1:2 else 1L
+  )
+  expect_identical(wait_generations("workspace_nested$df", 2L, timeout = 0.5), 1L)
+
   # The opt-out and expressions that are not a single variable stay fixed.
   options(sess.dataviewer.track = FALSE)
   fixed <- data.frame(a = 1:3)
@@ -433,38 +448,6 @@ local({
     expect_identical(wait_generations("arrow", 1L), 1L)
   }
 
-  # Explicit View() in Interactive opens the regular jdv panel before trying
-  # the inline rich-output path used by ordinary cell results.
-  unlockBinding("request_client", ns)
-  assign(
-    "request_client",
-    function(action, args = list()) {
-      expect_identical(action, "jdv/address")
-      list(address = address)
-    },
-    envir = ns
-  )
-  lockBinding("request_client", ns)
-  runtime$interactive_connected <- TRUE
-  utils::View(sample, "interactive explicit")
-  runtime$interactive_connected <- FALSE
-  expect_identical(wait_generations("interactive explicit", 1L), 1L)
-
-  # An Interactive session answering a request cannot ask for its controller's address.
-  unlockBinding("request_client", ns)
-  assign("request_client", original_request_client, envir = ns)
-  lockBinding("request_client", ns)
-  local({
-    # Interactive notifications do not use this pipe, so the decision is checked.
-    on.exit({
-      runtime$interactive_connected <- FALSE
-      runtime$answering_request <- NULL
-    })
-    runtime$interactive_connected <- TRUE
-    runtime$answering_request <- TRUE
-    expect_false(sess:::.jdv_connect())
-  })
-  expect_identical(jdv::jdv_connection()$address, address)
   configured <- runtime$attach_jdv
   runtime$attach_jdv <- list(unavailable = list(code = "listener_failed", message = "No listener"))
   expect_false(sess:::.jdv_connect())

@@ -147,6 +147,7 @@
 #' @param managed Whether the agent owns the arf process and its output pipes.
 #' @keywords internal
 interactive_start <- function(config, managed = FALSE) {
+  .jdv_load_available()
   if (isTRUE(.sess_env$interactive_connected)) {
     stop("This R process already belongs to an Interactive agent")
   }
@@ -261,7 +262,8 @@ interactive_start <- function(config, managed = FALSE) {
       rPath = file.path(R.home("bin"), if (.Platform$OS.type == "windows") "R.exe" else "R"),
       libraryPaths = as.list(.libPaths()),
       sessionId = .session_id(),
-      nativeConsole = FALSE
+      nativeConsole = FALSE,
+      jdv = .jdv_supported()
     )
   )
   invisible(NULL)
@@ -273,7 +275,7 @@ interactive_start <- function(config, managed = FALSE) {
 #' @param code R code to evaluate in the global environment.
 #' @param source Optional source-location metadata.
 #' @keywords internal
-interactive_execute <- function(id, code, source = NULL) {
+interactive_execute <- function(id, code, source = NULL, jdv_revision = NULL) {
   .sess_env$interactive_skip_task <- TRUE
   if (!isTRUE(.sess_env$interactive_connected)) {
     stop("No Interactive agent connected")
@@ -287,15 +289,22 @@ interactive_execute <- function(id, code, source = NULL) {
   if (exists(id, envir = .sess_env$interactive_seen, inherits = FALSE)) {
     stop("Execution identifier already evaluated; query the agent for its result")
   }
+  if (
+    !is.null(jdv_revision) &&
+      (!is.numeric(jdv_revision) || length(jdv_revision) != 1L || is.na(jdv_revision))
+  ) {
+    stop("Invalid jdv route revision")
+  }
   assign(id, TRUE, envir = .sess_env$interactive_seen)
   .sess_env$interactive_id <- id
+  # A viewer opened by this code needs the route the agent expected when it
+  # dispatched the code, or a later one; see .jdv_route_address().
+  .sess_env$interactive_jdv_revision <- jdv_revision
   .sess_env$interactive_plot_groups <- integer()
   on.exit(
     {
-      # Live full-table viewers must discard cached filter/sort indices after code
-      # may have edited their data by reference (including failed executions).
-      .sess_env$dataview_revision <- (.sess_env$dataview_revision %||% 0) + 1
       .sess_env$interactive_id <- NULL
+      .sess_env$interactive_jdv_revision <- NULL
       .interactive_plot_context()
     },
     add = TRUE
@@ -455,6 +464,109 @@ interactive_execute <- function(id, code, source = NULL) {
   }
 }
 
+.interactive_table_text <- function(value) {
+  file <- tempfile("table-print-")
+  on.exit(unlink(file))
+  tryCatch(
+    {
+      # Use the class printer and current R options. A file bounds the amount we
+      # retain in memory even when a custom printer produces a very large table.
+      # Binary output keeps notebook newlines portable on Windows too.
+      connection <- file(file, open = "wb")
+      tryCatch(utils::capture.output(print(value), file = connection), finally = close(connection))
+      limit <- 256L * 1024L
+      text <- readChar(file, nchars = limit, useBytes = TRUE)
+      if (!length(text)) {
+        text <- ""
+      }
+      text <- iconv(text, to = "UTF-8", sub = "")
+      if (file.info(file)$size > limit) {
+        text <- paste0(text, "\n[Printed preview truncated at 256 KiB]\n")
+      }
+      list(printedText = text)
+    },
+    error = function(e) list(printError = conditionMessage(e))
+  )
+}
+
+interactive_preview_text <- function(value) {
+  prefix <- substr(value, 1L, 1001L)
+  long <- !is.na(prefix) & nchar(prefix) > 1000L
+  prefix[long] <- paste0(substr(prefix[long], 1L, 1000L), "… [truncated]")
+  prefix
+}
+
+interactive_cell_preview <- function(value, depth = 0L, budget = new.env(parent = emptyenv())) {
+  if (is.null(budget$remaining)) {
+    budget$remaining <- 100L
+  }
+  size <- if (is.null(dim(value))) length(value) else prod(dim(value))
+  if (
+    size > budget$remaining ||
+      depth >= 3L ||
+      is.environment(value) ||
+      isS4(value) ||
+      is.function(value) ||
+      (is.list(value) && is.object(value) && !is.data.frame(value) && !inherits(value, "POSIXlt"))
+  ) {
+    shape <- if (is.null(dim(value))) length(value) else dim(value)
+    return(sprintf("<%s [%s]>", class(value)[[1L]], paste(shape, collapse = " x ")))
+  }
+  budget$remaining <- budget$remaining - max(1L, size)
+  if (is.data.frame(value)) {
+    value <- value[seq_len(nrow(value)), , drop = FALSE]
+    for (i in seq_len(ncol(value))) {
+      if (is.list(value[[i]]) && is.null(dim(value[[i]])) && !inherits(value[[i]], "POSIXlt")) {
+        value[[i]] <- lapply(
+          value[[i]],
+          interactive_cell_preview,
+          depth = depth + 1L,
+          budget = budget
+        )
+      } else if (is.character(value[[i]])) {
+        value[[i]] <- interactive_preview_text(value[[i]])
+      }
+    }
+    return(value)
+  }
+  if (is.list(value) && !is.object(value)) {
+    return(lapply(value, interactive_cell_preview, depth = depth + 1L, budget = budget))
+  }
+  if (is.character(value)) {
+    return(interactive_preview_text(value))
+  }
+  if (is.complex(value)) {
+    formatted <- format(value, trim = TRUE, justify = "none")
+    formatted[is.na(value)] <- NA_character_
+    return(formatted)
+  }
+  value
+}
+
+.interactive_table_snapshot <- function(value) {
+  source_rows <- nrow(value)
+  # Bound work before copying or invoking a class printer. Bounding the printed
+  # bytes afterwards does not prevent a printer from scanning billions of rows.
+  limit <- max(1L, min(1000L, floor(100000 / max(1L, ncol(value)))))
+  truncated <- source_rows > limit
+  # Row subsetting already allocates independent data.table columns. Calling
+  # copy() afterwards also duplicates attributes and objects inside list cells.
+  snapshot <- value[seq_len(min(source_rows, limit)), , drop = FALSE]
+  if (is.data.frame(snapshot)) {
+    for (position in seq_len(ncol(snapshot))) {
+      column <- snapshot[[position]]
+      if (is.list(column) && is.null(dim(column)) && !inherits(column, "POSIXlt")) {
+        snapshot[[position]] <- lapply(column, interactive_cell_preview)
+      } else if (is.character(column)) {
+        snapshot[[position]] <- interactive_preview_text(column)
+      }
+    }
+  } else if (is.character(snapshot)) {
+    snapshot[] <- interactive_preview_text(snapshot)
+  }
+  list(value = snapshot, source_rows = source_rows, truncated = truncated)
+}
+
 # jdv handles back the inline table and list previews ------------------------
 #
 # Each table or list output holds one registry-free jdv handle (no viewer slot,
@@ -462,9 +574,7 @@ interactive_execute <- function(id, code, source = NULL) {
 # extension, which pages, sorts, filters and explores through `jdv_handle_request`
 # inspections. Handles are closed when the output is cleared, the registry
 # exceeds its bound, or the Interactive bridge stops; jdv also closes
-# unreachable handles. Without a supported jdv (or with
-# options(sess.dataviewer = "sess")) the previous dataview registry serves the
-# same outputs.
+# unreachable handles. Without a supported jdv, R prints the value.
 
 .interactive_handle_limit <- 64L
 .interactive_page_bytes <- 256L * 1024L
@@ -472,7 +582,7 @@ interactive_execute <- function(id, code, source = NULL) {
 .interactive_preview_bytes <- 1536L * 1024L
 
 .interactive_jdv_usable <- function() {
-  !identical(getOption("sess.dataviewer", "auto"), "sess") && .jdv_supported()
+  .jdv_supported()
 }
 
 .interactive_handle_store <- function() {
@@ -511,9 +621,10 @@ interactive_execute <- function(id, code, source = NULL) {
 }
 
 # Capture `value` and read its descriptor and preview pages. Returns NULL, leaving no
-# handle behind, when jdv cannot represent the value; the caller then uses the
-# dataview registry.
-.interactive_handle_preview <- function(value, kind, data = list()) {
+# handle behind, when jdv cannot represent the value; the caller prints it. `printed`
+# runs R's printer only once jdv has returned the first page, so that a fallback
+# never prints the value twice.
+.interactive_handle_preview <- function(value, kind, data = list(), printed = NULL) {
   if (!.interactive_jdv_usable()) {
     return(NULL)
   }
@@ -525,6 +636,18 @@ interactive_execute <- function(id, code, source = NULL) {
       .interactive_handle_store()
       id <- paste0("h", .sess_env$interactive_handle_seq + 1L)
       page <- if (kind == "table") {
+        request <- function(offset) {
+          jdv::jdv_handle_request(
+            handle,
+            "grid/rows",
+            list(offset = offset, limit = 20L - offset),
+            max_bytes = .interactive_page_bytes
+          )
+        }
+        first <- request(0L)
+        if (!is.null(printed)) {
+          data <- c(data, printed())
+        }
         fits <- function(pages) {
           event <- c(list(kind = kind, handleId = id, descriptor = descriptor, page = pages), data)
           bytes <- nchar(.interactive_event_json("display", event), type = "bytes")
@@ -537,12 +660,15 @@ interactive_execute <- function(id, code, source = NULL) {
         pages <- character()
         offset <- 0L
         repeat {
-          next_page <- jdv::jdv_handle_request(
-            handle,
-            "grid/rows",
-            list(offset = offset, limit = 20L - offset),
-            max_bytes = .interactive_page_bytes
-          )
+          # R has printed the value by now: a later page that fails only shortens the preview.
+          next_page <- if (offset == 0L) {
+            first
+          } else {
+            tryCatch(request(offset), error = function(e) NULL)
+          }
+          if (is.null(next_page)) {
+            break
+          }
           if (!fits(c(pages, next_page))) {
             break
           }
@@ -623,8 +749,7 @@ handle_jdv_handle_close <- function(params) {
 }
 
 # Show the output's value, or the element at `path`, in the Data Viewer panel by
-# registering it through the stage A jdv connection. Returns FALSE when the panel
-# cannot be opened.
+# registering it through the jdv connection. Open failures reach the caller.
 handle_jdv_open_viewer <- function(params) {
   entry <- .interactive_handle_entry(params$handle_id)
   title <- params$title
@@ -638,8 +763,50 @@ handle_jdv_open_viewer <- function(params) {
 }
 
 .interactive_rich_value <- function(value) {
-  if (.interactive_viewer_value(value, .interactive_handle_preview)) {
-    return(TRUE)
+  if (.interactive_jdv_usable() && (is.data.frame(value) || is.matrix(value))) {
+    snapshot <- .interactive_table_snapshot(value)
+    printed <- function() {
+      printed <- .interactive_table_text(snapshot$value)
+      if (snapshot$truncated && !is.null(printed$printedText)) {
+        printed$printedScope <- sprintf(
+          "Snapshot: first %s of %s rows",
+          format(nrow(snapshot$value), big.mark = ",", scientific = FALSE, trim = TRUE),
+          format(snapshot$source_rows, big.mark = ",", scientific = FALSE, trim = TRUE)
+        )
+        printed$printedText <- paste0(printed$printedText, "\n[", printed$printedScope, "]\n")
+      }
+      printed
+    }
+    preview <- .interactive_handle_preview(
+      value,
+      "table",
+      list(sourceRows = snapshot$source_rows),
+      printed
+    )
+    if (!is.null(preview)) {
+      .interactive_event("display", c(list(kind = "table"), preview))
+      return(TRUE)
+    }
+    return(FALSE)
+  }
+  if (is.list(value) && !is.object(value)) {
+    preview <- .interactive_handle_preview(value, "list")
+    if (!is.null(preview)) {
+      .interactive_event(
+        "display",
+        c(
+          list(
+            kind = "list",
+            handleId = preview$handleId,
+            descriptor = preview$descriptor,
+            page = preview$page
+          ),
+          .interactive_table_text(value)
+        )
+      )
+      return(TRUE)
+    }
+    return(FALSE)
   }
   if (inherits(value, "htmlwidget") && requireNamespace("htmlwidgets", quietly = TRUE)) {
     directory <- tempfile("widget-")
