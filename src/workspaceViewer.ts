@@ -13,6 +13,8 @@ import {
     ThemeIcon,
 } from 'vscode';
 import { runTextInTerm } from './rTerminal';
+import { RpcTimeoutError } from './nativeRpc';
+import { WORKSPACE_VIEW_LATE_MESSAGE } from './sessProtocol';
 import {
     workspaceData,
     WorkspaceData,
@@ -578,20 +580,40 @@ export async function loadWorkspace(): Promise<void> {
 
 export async function viewItem(node: GlobalEnvItem): Promise<void> {
     if (node.owner && !node.owner.workspaceUnavailable && node.rootName) {
-        if (!node.objectPath.length) {
-            await runWorkspaceCode(
-                `View(get(${JSON.stringify(node.rootName)}, envir = .GlobalEnv, inherits = FALSE), title = ${JSON.stringify(node.rootName)})`,
-                node.owner,
+        if (node.owner.jdv === undefined) {
+            void window.showWarningMessage(
+                'R Workspace: This R Interactive session was started by an earlier version of vscode-R. Restart the session, or detach and adopt it again, to use the data viewer.',
             );
             return;
         }
-        await sessionRequest(
-            {
-                method: 'workspace_view',
-                params: { name: node.rootName, path: node.objectPath },
-            },
-            node.owner,
-        );
+        if (!node.owner.jdv) {
+            void window.showWarningMessage(
+                'R Workspace: A compatible jdv is unavailable in this R session. Restart or attach the session to prepare jdv.',
+            );
+            return;
+        }
+        // Ask the session directly rather than typing View() into its console:
+        // R resolves the name in .GlobalEnv and lets jdv follow a root item.
+        try {
+            await sessionRequest(
+                {
+                    method: 'workspace_view',
+                    params: { name: node.rootName, path: node.objectPath },
+                },
+                node.owner,
+                { throwOnError: true },
+            );
+        } catch (error) {
+            // A terminal session handles the request once R is idle, so a busy R
+            // can still open the item after the wait ends.
+            const message =
+                error instanceof RpcTimeoutError
+                    ? WORKSPACE_VIEW_LATE_MESSAGE
+                    : error instanceof Error
+                      ? error.message
+                      : String(error);
+            void window.showWarningMessage(`R Workspace: ${message}`);
+        }
     }
 }
 

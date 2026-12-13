@@ -1702,8 +1702,9 @@ suite('Standalone plot restoration', () => {
     /** How long one live httpgd evaluation may take, and when to log its timeline. */
     const evaluationTimeoutMs = 25000;
     const slowEvaluationMs = 5000;
-    /** Room for a slow first evaluation and the steps after it. */
-    const liveHttpgdTestTimeoutMs = 60000;
+    // Opening and drawing on the first httpgd device can exceed 25s on Windows CI.
+    const windowsStartupAllowanceMs = process.platform === 'win32' ? 60000 : 0;
+    const liveHttpgdTestTimeoutMs = 60000 + windowsStartupAllowanceMs;
 
     async function startHttpgdR(context: Mocha.Context) {
         try {
@@ -1795,9 +1796,7 @@ suite('Standalone plot restoration', () => {
                 });
             let line: string;
             try {
-                // R's first httpgd device and plot in a process can take
-                // several seconds on Windows, far longer than a transition
-                // inside the extension host, so allow more than the default.
+                const timeoutMs = evaluationTimeoutMs + (id === 1 ? windowsStartupAllowanceMs : 0);
                 line = await waitForValue(() => {
                     if (r.exitCode !== null || r.signalCode !== null) {
                         throw new Error(`R exited: ${errors}`);
@@ -1807,7 +1806,7 @@ suite('Standalone plot restoration', () => {
                     return start >= 0 && end >= 0
                         ? output.slice(start + marker.length, end)
                         : undefined;
-                }, evaluationTimeoutMs);
+                }, timeoutMs);
             } catch (error) {
                 throw new Error(`${(error as Error).message}\nDiagnostics: ${describe()}`, {
                     cause: error,
@@ -1846,7 +1845,7 @@ suite('Standalone plot restoration', () => {
             sandbox.stub(session, 'resolvePlotSession').returns(source);
             const first = await manager();
             const firstUrl = await evaluate(
-                'options(device=function(...) httpgd::hgd(silent=TRUE)); plot(1:10, main="FIRST DEVICE"); first_device <- dev.cur(); httpgd::hgd_url()',
+                'options(device=function(...) httpgd::hgd(silent=TRUE)); dev.new(); plot(1:10, main="FIRST DEVICE"); first_device <- dev.cur(); httpgd::hgd_url()',
             );
             await first.showHttpgdPlot(firstUrl, source);
             const viewer = first.httpgdManager.viewers[0];
@@ -1876,19 +1875,24 @@ suite('Standalone plot restoration', () => {
             assert.ok(viewer.plots[1].data.includes('SECOND DEVICE'));
             await viewer.prevPlot();
             assert.strictEqual(viewer.activePlot, viewer.plots[0].id);
+            // A breaking change in unigd 1.0.0 shortened SVG numbers (920 instead of
+            // 920.00). Accept both forms so the test passes with unigd before and
+            // after 1.0.0.
+            const hasSvgSize = (data: string, attribute: 'width' | 'height', size: number) =>
+                new RegExp(`${attribute}="${size}(?:\\.00)?"`).test(data);
             viewer.viewWidth = 920;
             viewer.viewHeight = 680;
             await viewer.focusPlot();
             assert.strictEqual(viewer.plots[0].width, 920);
             assert.ok(viewer.plots[0].data.includes('FIRST DEVICE'));
-            assert.ok(!viewer.plots[0].data.includes('width="920.00"'));
+            assert.ok(!hasSvgSize(viewer.plots[0].data, 'width', 920));
             // Reactivation alone must apply the deferred size, without another
             // resize event, new plot, or annotation to invalidate the drawing.
             await evaluate('dev.set(first_device); "OK"');
             await waitForValue(() =>
-                viewer.plots[0].data.includes('width="920.00"') ? true : undefined,
+                hasSvgSize(viewer.plots[0].data, 'width', 920) ? true : undefined,
             );
-            assert.ok(viewer.plots[0].data.includes('height="680.00"'));
+            assert.ok(hasSvgSize(viewer.plots[0].data, 'height', 680));
             assert.ok(viewer.plots[0].data.includes('FIRST DEVICE'));
             const file = path.join(directory, 'first.svg');
             await viewer.exportPlot(viewer.activePlot, 'svgp', file);
@@ -1898,7 +1902,7 @@ suite('Standalone plot restoration', () => {
             assert.ok(viewer.plots[2].data.includes('THIRD PLOT'));
             viewer.viewWidth = 960;
             await viewer.focusPlot(viewer.plots[0].id);
-            assert.ok(viewer.plots[0].data.includes('width="960.00"'));
+            assert.ok(hasSvgSize(viewer.plots[0].data, 'width', 960));
             assert.ok(viewer.plots[0].data.includes('FIRST DEVICE'));
             panel!.dispose();
             const titles = (plots: HttpgdViewer['plots']) =>
@@ -1978,7 +1982,7 @@ suite('Standalone plot restoration', () => {
             source.host = os.hostname();
             const value = await manager();
             const first = await process.evaluate(
-                'options(device=function(...) httpgd::hgd(silent=TRUE)); plot(1:5, main="FIRST DEVICE"); first_device <- dev.cur(); httpgd::hgd_url()',
+                'options(device=function(...) httpgd::hgd(silent=TRUE)); dev.new(); plot(1:5, main="FIRST DEVICE"); first_device <- dev.cur(); httpgd::hgd_url()',
             );
             await value.showHttpgdPlot(first, source);
             viewer = value.httpgdManager.viewers[0];
@@ -3201,6 +3205,48 @@ suite('Standalone plot restoration', () => {
         const keys = update.getCalls().map((call) => call.args[0]);
         assert.ok(keys.includes('r.plot.httpgdSelection'));
         assert.ok(!keys.includes('r.plot.httpgdHistory'));
+    });
+
+    test('httpgd restores navigation during a retained-content write', async () => {
+        sandbox.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const source = owner('writing-selection', '321');
+        const value = await manager();
+        await value.showHttpgdPlot('http://localhost:1234', source);
+        const viewer = value.httpgdManager.viewers[0];
+        const ids = ['a', 'b'];
+        viewer.api.restorePlots(
+            ids.map((id) => ({ id, reference: { origin: viewer.origin, id } })),
+        );
+        sandbox.stub(viewer.api, 'getPlotText').resolves('<svg>retained</svg>');
+        await RefreshViewer.prototype.receivePlots.call(viewer, ids, new Set(ids));
+
+        const started = deferred<void>();
+        const finish = deferred<void>();
+        (extensionContext.workspaceState.update as sinon.SinonStub).callsFake(
+            async (key: string, data: unknown) => {
+                if (key === 'r.plot.httpgdHistory') {
+                    started.resolve();
+                    await finish.promise;
+                }
+                state.set(key, structuredClone(data));
+            },
+        );
+        const saving = value.httpgdManager.saveConnections();
+        await started.promise;
+        try {
+            await viewer.focusPlot('a');
+            viewer.hidePlot('b');
+        } finally {
+            finish.resolve();
+        }
+        await saving;
+        await value.dispose();
+
+        const restored = await (await manager()).httpgdManager.restoreConnection(source);
+        assert.deepStrictEqual(restored?.snapshotSelection(), {
+            activePlot: 'a',
+            hiddenPlots: ['b'],
+        });
     });
 
     test('httpgd exit during a retained-content write removes its images and selection', async () => {

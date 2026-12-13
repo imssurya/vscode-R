@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { config } from '../util';
 import { runChunksInTerm, runSource } from '../rTerminal';
+import { getRmdCompletionRange } from '../completionRange';
 import {
     createChunkCommands,
     shouldDisplayChunkOptions,
@@ -236,22 +237,19 @@ export class RMarkdownCompletionItemProvider implements vscode.CompletionItemPro
         'include',
         'purl',
     ];
-    public readonly chunkOptionCompletionItems: vscode.CompletionItem[];
-
-    constructor() {
-        this.chunkOptionCompletionItems = this.chunkOptions.map((x: string) => {
-            const item = new vscode.CompletionItem(`${x}`);
-            item.insertText = `${x}=`;
-            return item;
-        });
-    }
 
     public provideCompletionItems(
         document: vscode.TextDocument,
         position: vscode.Position,
     ): vscode.CompletionItem[] | undefined {
         if (shouldDisplayChunkOptions(document, position)) {
-            return this.chunkOptionCompletionItems;
+            const range = getRmdCompletionRange(document, position);
+            return this.chunkOptions.map((x: string) => {
+                const item = new vscode.CompletionItem(x);
+                item.insertText = `${x}=`;
+                item.range = range;
+                return item;
+            });
         }
 
         return undefined;

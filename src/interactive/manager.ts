@@ -1,6 +1,8 @@
 import { DesktopWebRPackageSource } from './webRPackageStore';
 import { AgentWebRFileAccess } from './webRFiles';
 import { WEBR_FILE_SCHEME, sessionFileOwner, WebRSessionFiles } from '../webr/sessionFiles';
+import { openWebRViewer } from '../webr/viewerPanels';
+import { migrateSavedViewerOutput } from './savedViewerOutput';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -32,11 +34,11 @@ import {
     defaultStorage,
     discoverSessions,
     hasSessionEndpoint,
-    launchAgent,
     newIdentity,
     prepareNodeRuntime,
     readSessionManifest,
 } from './launcher';
+import { launchWithStartupJdv, STARTUP_WITH_JDV_TIMEOUT } from './startupJdv';
 import { NodeRuntime, resolveNodeRuntime } from './nodeExecutable';
 import { backendDescriptor, prepareBackendRuntime } from './backendRegistry';
 import {
@@ -51,6 +53,7 @@ import { prepareSupervisor } from './supervisor';
 import { Transcript, TranscriptCell } from './transcript';
 import {
     DISPLAY_MIME,
+    savedViewerItems,
     InteractiveSerializer,
     persistentCellMetadata,
     persistentNotebookMetadata,
@@ -60,10 +63,8 @@ import { setInteractiveExecutor } from './executionTarget';
 import * as session from '../session';
 import { applyJdvRowCount, disposeJdvHost, getJdvAddress } from '../jdvViewer';
 import * as util from '../util';
-import type { ListViewNavigation } from '../listViewer';
 import { escapeXml } from './plotSvg';
 import { ensureWorkspaceViewer } from '../extension';
-import { queryTablePage } from './tableQuery';
 import { tableColumnAlignment, tableDisplayValue, tableSnapshotSummary } from './tableFormatting';
 import { HistoryPage, searchHistory } from './history';
 import { readExecutionRecordsAsync, readPreviousJournalAsync } from './journal';
@@ -82,8 +83,8 @@ import {
 } from './sessionLifecycle';
 import { InteractiveInputFeatures } from './inputFeatures';
 import { createListAdapter, isJdvOutput, listRequest, queryJdvTablePage } from './jdvTable';
-import type { TreeAdapter } from '../jdvAdapter';
-import { acquireInteractiveJdvAddress, disposeInteractiveJdvHostOnControlLoss } from './jdvAddress';
+import type { JdvPathStep, TreeAdapter } from '../jdvAdapter';
+import { acquireInteractiveJdvAddress, watchInteractiveJdvHost } from './jdvAddress';
 
 interface InteractiveView {
     client: AgentClient;
@@ -279,7 +280,7 @@ export class InteractiveManager
         );
         command('r.interactive.takeControl', (value) =>
             this.forView(value, async (view) => {
-                view.client.control = await view.client.request<boolean>('claim', { force: true });
+                await view.client.claim(true);
                 this.updateStatus();
                 this.changes.fire(undefined);
             }),
@@ -1187,6 +1188,27 @@ export class InteractiveManager
         }</body></html>`;
     }
 
+    /** The table or list view chosen for a saved output, or the configured default. */
+    private outputView(
+        view: InteractiveView,
+        generation: unknown,
+        data: Record<string, unknown>,
+    ): { listView?: unknown; tableView?: unknown } {
+        const preference = this.outputViews.get(
+            `${view.client.manifest.id}:${String(generation)}:${String(data.displayId)}`,
+        );
+        if (data.kind === 'list') {
+            return { listView: preference?.listView ?? 'list' };
+        }
+        if (data.kind === 'table') {
+            return {
+                tableView:
+                    preference?.tableView ?? util.config().get('interactive.tableView', 'table'),
+            };
+        }
+        return {};
+    }
+
     private defaultExportUri(view: InteractiveView, suffix: string): vscode.Uri {
         const name =
             view.client.manifest.label
@@ -1372,8 +1394,12 @@ export class InteractiveManager
                 });
                 config = runtime.config;
                 progress.report({ message: 'Launching the independent session agent' });
-                const manifest = await launchAgent(config, runtime.agent, node, (text) =>
-                    this.output.appendLine(text),
+                const manifest = await launchWithStartupJdv(
+                    config,
+                    runtime.agent,
+                    node,
+                    this.context,
+                    (text) => this.output.appendLine(text),
                 );
                 this.refresh();
                 await this.open(manifest);
@@ -1682,8 +1708,15 @@ export class InteractiveManager
         if (previous) {
             this.disposeView(previous, false);
         }
-        const client = new AgentClient(manifest, this.clientId);
-        const created: vscode.Disposable[] = [{ dispose: () => client.close() }];
+        const client = this.createClient(manifest);
+        const created: vscode.Disposable[] = [
+            {
+                dispose: () => {
+                    client.close();
+                    disposeJdvHost(interactiveJdvHostKey(manifest.id, manifest.generation));
+                },
+            },
+        ];
         try {
             try {
                 await client.connect();
@@ -1967,6 +2000,41 @@ export class InteractiveManager
         session.updateSessionLanguageEnvironment(target, manifest.rPath, manifest.libraryPaths);
     }
 
+    private createClient(manifest: SessionManifest): AgentClient {
+        if (manifest.provider === 'webr') {
+            const client = new AgentClient(manifest, this.clientId);
+            client.on('hint', (method: string, params: Record<string, unknown>) => {
+                if (method === 'webR/view' && client.control && typeof params.title === 'string') {
+                    void openWebRViewer(
+                        this.context.extensionUri,
+                        (request) => client.request('inspect', request),
+                        params,
+                        [],
+                        params.title,
+                        undefined,
+                        true,
+                    ).catch((error) => this.report(error));
+                }
+            });
+            return client;
+        }
+        const client = new AgentClient(manifest, this.clientId, async (current) => {
+            if (current.status === 'exited' || current.status === 'stopping') {
+                throw new Error('The R session is unavailable.');
+            }
+            const hostKey = interactiveJdvHostKey(current.id, current.generation);
+            const address = await getJdvAddress(`${current.id}:${current.generation}`, hostKey);
+            return { address, dispose: () => disposeJdvHost(hostKey, address) };
+        });
+        const sessionId = `${manifest.id}:${manifest.generation}`;
+        const hostKey = interactiveJdvHostKey(manifest.id, manifest.generation);
+        watchInteractiveJdvHost(client, {
+            rowCount: (params) => applyJdvRowCount(sessionId, params),
+            disposeHost: () => disposeJdvHost(hostKey),
+        });
+        return client;
+    }
+
     private registerTarget(client: AgentClient): session.Session {
         const manifest = client.manifest;
         const target = session.registerSessionTransport(
@@ -1985,6 +2053,7 @@ export class InteractiveManager
         target.rVer = manifest.rVersion ?? '';
         target.processExited = manifest.status === 'exited';
         this.updateLanguageEnvironment(target, manifest);
+        target.jdv = manifest.capabilities.jdv;
         target.label = manifest.label;
         target.execute = async (code) => {
             const view = [...this.views.values()].find((item) => item.target === target);
@@ -1997,8 +2066,6 @@ export class InteractiveManager
     }
 
     private listen(view: InteractiveView, client: AgentClient): void {
-        const hostKey = interactiveJdvHostKey(client.manifest.id, client.manifest.generation);
-        let hadControl = client.control;
         client.on('event', (event: SessionEvent) => {
             if (view.client !== client) {
                 return;
@@ -2011,17 +2078,10 @@ export class InteractiveManager
             if (view.client !== client) {
                 return;
             }
-            const hasControl = client.control;
-            disposeInteractiveJdvHostOnControlLoss(hadControl, hasControl, () =>
-                disposeJdvHost(hostKey),
-            );
-            hadControl = hasControl;
             this.updateStatus();
             this.changes.fire(undefined);
         });
         client.on('disconnect', () => {
-            disposeJdvHost(hostKey);
-            hadControl = false;
             if (view.client !== client || view.restarting) {
                 return;
             }
@@ -2099,6 +2159,7 @@ export class InteractiveManager
         view.target.rVer = snapshot.manifest.rVersion ?? '';
         view.target.processExited = snapshot.manifest.status === 'exited';
         this.updateLanguageEnvironment(view.target, snapshot.manifest);
+        view.target.jdv = snapshot.manifest.capabilities.jdv;
         view.base = snapshot.manifest.assetBase
             ? (
                   await vscode.env.asExternalUri(vscode.Uri.parse(snapshot.manifest.assetBase))
@@ -2355,6 +2416,7 @@ export class InteractiveManager
                     string,
                     boolean
                 >;
+                view.target.jdv = view.client.manifest.capabilities.jdv;
             }
             if (typeof event.data.rPath === 'string') {
                 view.client.manifest.rPath = event.data.rPath;
@@ -2396,48 +2458,9 @@ export class InteractiveManager
             void this.prompt(view, event.data);
         } else if (event.type === 'clientRequest' && view.client.control) {
             void this.clientRequest(view, event.data);
-        } else if (event.type === 'viewer' && event.data.method === 'dataview') {
-            const params = object(event.data.params ?? {});
-            const title =
-                typeof params.title === 'string'
-                    ? params.title
-                    : Array.isArray(params.title) &&
-                        params.title.every((line: unknown) => typeof line === 'string')
-                      ? params.title.join(',')
-                      : undefined;
-            const viewer =
-                util.config().get<Record<string, string>>('session.viewers.viewColumn')?.view ??
-                'Two';
-            if (
-                viewer !== 'Disable' &&
-                typeof params.source === 'string' &&
-                params.source &&
-                typeof params.type === 'string' &&
-                params.type &&
-                title &&
-                (params.file === undefined ||
-                    params.file === null ||
-                    typeof params.file === 'string') &&
-                (params.view_id === undefined ||
-                    params.view_id === null ||
-                    typeof params.view_id === 'string')
-            ) {
-                await session.showDataView(
-                    params.source,
-                    params.type,
-                    title,
-                    params.file ?? '',
-                    viewer,
-                    params.view_id || undefined,
-                    params.navigation as ListViewNavigation | undefined,
-                    view.target.sessionId,
-                    typeof params.state_generation === 'number'
-                        ? params.state_generation
-                        : undefined,
-                );
-            }
         } else if (event.type === 'notification') {
             const params = object(event.data.params ?? {});
+            // An agent from before live hints still journals the row count.
             if (event.data.method === 'jdv/rowCount') {
                 applyJdvRowCount(view.target.sessionId, params);
             }
@@ -2616,16 +2639,11 @@ export class InteractiveManager
                     connected: view.client.connected,
                     running: !['exited', 'stopping'].includes(view.client.manifest.status),
                 };
-                const preference = this.outputViews.get(
-                    `${view.client.manifest.id}:${cell.generation}:${String(data.displayId)}`,
-                );
-                if (data.kind === 'list') {
-                    display.listView = preference?.listView ?? 'list';
-                }
-                if (data.kind === 'table') {
-                    display.tableView =
-                        preference?.tableView ??
-                        util.config().get('interactive.tableView', 'table');
+                Object.assign(display, this.outputView(view, cell.generation, data));
+                const migrated = savedViewerItems(display);
+                if (migrated) {
+                    outputs.push(new vscode.NotebookCellOutput(migrated));
+                    continue;
                 }
                 if (data.svg || data.asset) {
                     display.url =
@@ -2916,12 +2934,11 @@ export class InteractiveManager
         const client = view.client;
         const params = object(data.params ?? {});
         try {
-            let result: unknown;
-            if (data.method === 'jdv/address') {
-                result = { address: await this.jdvAddress(view) };
-            } else {
-                result = await session.handleEditorRequest(String(data.method), params);
-            }
+            // Protocol 1 agents already running before the extension update still ask R's client.
+            const result =
+                data.method === 'jdv/address'
+                    ? { address: await this.jdvAddress(view) }
+                    : await session.handleEditorRequest(String(data.method), params);
             await client.request('clientReply', { id: data.id, result });
         } catch (error) {
             await client
@@ -2980,13 +2997,28 @@ export class InteractiveManager
     private async openHandleViewer(
         view: InteractiveView,
         data: Record<string, unknown>,
-        path: unknown[],
+        path: JdvPathStep[],
         title: string,
     ): Promise<void> {
-        // R cannot wait for a reply to its own request while answering this inspection,
-        // so the listener address is handed over instead of being requested.
-        const address = await this.jdvAddress(view);
-        const opened = await view.client.request<boolean>('inspect', {
+        const client = view.client;
+        if (client.manifest.provider === 'webr') {
+            await openWebRViewer(
+                this.context.extensionUri,
+                async (request) => {
+                    if (view.disposed || view.client !== client) {
+                        throw new Error('This webR session is no longer connected.');
+                    }
+                    return client.request('inspect', request);
+                },
+                data,
+                path,
+                title,
+            );
+            return;
+        }
+        // Existing protocol 1 agents still need an address on explicit opens.
+        const address = client.usesLeaseRevisions ? undefined : await this.jdvAddress(view);
+        const opened = await client.request<boolean>('inspect', {
             method: 'jdv_open_viewer',
             params: { handle_id: data.handleId, path, title, address },
         });
@@ -3088,38 +3120,24 @@ export class InteractiveManager
             }
             let result: unknown;
             switch (message.action) {
-                case 'table':
+                case 'table': {
                     if (data.kind !== 'table') {
                         return;
                     }
-                    if (isJdvOutput(data)) {
-                        await this.openHandleViewer(
-                            view,
-                            data,
-                            [],
-                            `Cell ${owner.record.order}: table`,
-                        );
-                        break;
-                    }
-                    await session.showDataView(
-                        'table',
-                        'json',
-                        `${view.client.manifest.label}: ${data.fullViewId ? 'full table' : 'table'}`,
-                        '',
-                        'Beside',
-                        String(data.fullViewId ?? data.viewId),
-                        undefined,
-                        view.target?.sessionId ?? null,
+                    await this.openHandleViewer(
+                        view,
+                        data,
+                        [],
+                        `Cell ${owner.record.order}: table`,
                     );
                     break;
+                }
                 case 'page': {
                     if (data.kind !== 'table') {
                         return;
                     }
-                    result = await (isJdvOutput(data) ? queryJdvTablePage : queryTablePage)(
-                        data,
-                        message,
-                        (request) => view.client.request('inspect', request),
+                    result = await queryJdvTablePage(data, message, (request) =>
+                        view.client.request('inspect', request),
                     );
                     break;
                 }
@@ -3137,76 +3155,22 @@ export class InteractiveManager
                     ) {
                         throw new Error('Invalid list path');
                     }
-                    if (isJdvOutput(data)) {
-                        const adapter = await this.listAdapter(view, data);
-                        const outcome = await listRequest(
-                            adapter,
+                    const adapter = await this.listAdapter(view, data);
+                    const outcome = await listRequest(
+                        adapter,
+                        data,
+                        { ...message, path: listPath },
+                        (request) => view.client.request('inspect', request),
+                    );
+                    if (outcome.open) {
+                        await this.openHandleViewer(
+                            view,
                             data,
-                            { ...message, path: listPath },
-                            (request) => view.client.request('inspect', request),
+                            outcome.open.path,
+                            `Cell ${owner.record.order}: ${outcome.open.title}`,
                         );
-                        if (outcome.open) {
-                            await this.openHandleViewer(
-                                view,
-                                data,
-                                outcome.open.path,
-                                `Cell ${owner.record.order}: ${outcome.open.title}`,
-                            );
-                        }
-                        result = outcome.result;
-                        break;
                     }
-                    const params = { view_id: data.viewId, path: listPath };
-                    if (message.action === 'listPage') {
-                        if (!Number.isSafeInteger(message.start) || Number(message.start) < 1) {
-                            throw new Error('Invalid list page');
-                        }
-                        result = await view.client.request('inspect', {
-                            method: 'workspace_children',
-                            params: { ...params, start: message.start },
-                        });
-                    } else {
-                        if (
-                            message.action === 'listItem' &&
-                            (!Number.isSafeInteger(message.index) || Number(message.index) < 1)
-                        ) {
-                            throw new Error('Invalid list index');
-                        }
-                        const navigation = await view.client.request<ListViewNavigation | boolean>(
-                            'inspect',
-                            {
-                                method:
-                                    message.action === 'listItem'
-                                        ? 'listview_view'
-                                        : 'listview_navigate',
-                                params: { ...params, index: message.index },
-                            },
-                        );
-                        if (!navigation) {
-                            throw new Error(
-                                'Unable to open this item. Check the R session and try again.',
-                            );
-                        }
-                        if (
-                            typeof navigation === 'object' &&
-                            Array.isArray(navigation.breadcrumbs)
-                        ) {
-                            if (message.action === 'list') {
-                                await session.showDataView(
-                                    'list',
-                                    'json',
-                                    `${view.client.manifest.label}: ${navigation.title}`,
-                                    '',
-                                    'Beside',
-                                    String(data.viewId),
-                                    navigation,
-                                    view.target.sessionId,
-                                );
-                            } else {
-                                result = { navigation };
-                            }
-                        }
-                    }
+                    result = outcome.result;
                     break;
                 }
                 case 'resize':
@@ -3624,12 +3588,10 @@ export class InteractiveManager
         if (view.restarting) {
             return;
         }
-        if (
-            !(
-                view.client.manifest.capabilities.restart ??
-                view.client.manifest.provider !== 'arf-existing'
-            )
-        ) {
+        if (!(
+            view.client.manifest.capabilities.restart ??
+            view.client.manifest.provider !== 'arf-existing'
+        )) {
             throw new Error(
                 'Restart adopted arf from its original terminal or session manager, then reconnect to the new process',
             );
@@ -3647,9 +3609,6 @@ export class InteractiveManager
             if (answer !== 'Restart Session' || view.disposed) {
                 return;
             }
-            disposeJdvHost(
-                interactiveJdvHostKey(view.client.manifest.id, view.client.manifest.generation),
-            );
             const storage = path.join(this.root, view.client.manifest.id);
             let config = JSON.parse(
                 fs.readFileSync(path.join(storage, 'config.json'), 'utf8'),
@@ -3733,6 +3692,9 @@ export class InteractiveManager
             } else if (view.client.manifest.status !== 'exited') {
                 throw new Error('Reconnect to the R session before restarting it.');
             }
+            disposeJdvHost(
+                interactiveJdvHostKey(view.client.manifest.id, view.client.manifest.generation),
+            );
             await view.chain;
             await view.outputQueue.flush();
             for (const { task } of view.executions.values()) {
@@ -3740,8 +3702,12 @@ export class InteractiveManager
             }
             view.executions.clear();
             view.client.close();
-            const manifest = await launchAgent(config, runtime.agent, node, (text) =>
-                this.output.appendLine(text),
+            const manifest = await launchWithStartupJdv(
+                config,
+                runtime.agent,
+                node,
+                this.context,
+                (text) => this.output.appendLine(text),
             );
             if (view.disposed) {
                 return;
@@ -3749,7 +3715,7 @@ export class InteractiveManager
             this.views.delete(`${manifest.id}:${generation}`);
             view.history.push(view.model);
             view.model = new Transcript(manifest.generation);
-            view.client = new AgentClient(manifest, this.clientId);
+            view.client = this.createClient(manifest);
             this.views.set(`${manifest.id}:${manifest.generation}`, view);
             const target = this.registerTarget(view.client);
             session.replaceSessionTransport(view.target, target);
@@ -3757,7 +3723,7 @@ export class InteractiveManager
             this.attachFiles(view);
             this.listen(view, view.client);
             await view.client.connect();
-            const deadline = Date.now() + 30000;
+            const deadline = Date.now() + STARTUP_WITH_JDV_TIMEOUT;
             while (
                 (await view.client.request<{ status: string }>('heartbeat')).status === 'starting'
             ) {
@@ -3772,6 +3738,7 @@ export class InteractiveManager
             target.rVer = snapshot.manifest.rVersion ?? '';
             target.processExited = snapshot.manifest.status === 'exited';
             this.updateLanguageEnvironment(target, snapshot.manifest);
+            target.jdv = snapshot.manifest.capabilities.jdv;
             view.prompts.clear();
             if (snapshot.workspace) {
                 target.workspaceData = snapshot.workspace as unknown as session.WorkspaceData;
@@ -3928,7 +3895,14 @@ export class InteractiveManager
                 sections.push(`<section><pre><code>${escapeXml(cell.record.code)}</code></pre>`);
                 for (const output of cell.outputs) {
                     const data = output.data;
-                    if (data.svg || data.asset) {
+                    // The same view the restored cell shows.
+                    const migrated = migrateSavedViewerOutput({
+                        ...data,
+                        ...this.outputView(view, cell.generation, data),
+                    });
+                    if (migrated) {
+                        sections.push(migrated.html ?? `<pre>${escapeXml(migrated.text)}</pre>`);
+                    } else if (data.svg || data.asset) {
                         const url = `${encodeURIComponent(path.basename(assetFolder))}/${exportedAssetName(String(data.svg ?? data.asset))}`;
                         sections.push(
                             data.svg || data.kind === 'image'
