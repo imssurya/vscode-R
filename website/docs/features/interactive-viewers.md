@@ -6,41 +6,81 @@ display tabular data, graphics, [htmlwidgets](http://www.htmlwidgets.org/) and
 
 ## Data viewer
 
-`View()` will open a tab to view the object.
+::: info Changed in vscode-R 3.6.0
+From vscode-R 3.6.0, the data viewer is provided by jdv. The built-in table and
+list viewers of earlier versions have been removed. Without jdv, `View()` is R's
+own function.
+:::
+
+When jdv is available, `View()` will open a tab to view the object.
 
 | Object type | Viewer |
 | --- | --- |
-| `data.frame` or `matrix` | paged table viewer |
-| [Apache Arrow](https://arrow.apache.org/docs/r/) table | paged table viewer |
-| Polars DataFrame | paged table viewer |
-| `list` | JSON viewer |
-| others, including environments | R code viewer |
+| `data.frame` or `matrix` | table viewer |
+| [Apache Arrow](https://arrow.apache.org/docs/r/) tables, batches, readers, datasets, and dplyr queries | forward-only table viewer |
+| Polars DataFrame, Series, or LazyFrame | forward-only table viewer |
+| nanoarrow array stream | forward-only table viewer |
+| other R objects, including lists | tree viewer |
 
 ### jdv
 
-When the [jdv](https://cran.r-project.org/package=jdv) package is installed in
-the library that the R session uses (`install.packages("jdv")`), `View()` on a
-data frame, matrix, list or Arrow data is served by jdv when it can be used.
-The table and list viewers stay the same; jdv reads the pages, sorts and
-filters in R.
+::: info New in vscode-R 3.6.0
+The jdv data viewer and its preparation at session startup are new in vscode-R 3.6.0.
+:::
+
+The [jdv](https://cran.r-project.org/package=jdv) package can serve `View()` for
+data frames, matrices, lists and Arrow data. vscode-R checks for a compatible
+copy (0.1.1 or later) when it starts or attaches a terminal session, starts R
+Interactive, or explicitly adopts an existing arf session. If it needs to install
+jdv, it asks during setup and installs into a vscode-R-managed library. User and
+project libraries are left alone. A source build may need system build tools.
+
+If jdv is unavailable, vscode-R leaves the session’s existing `View()` function in place.
+Workspace viewer actions explain why the VS Code viewer is unavailable.
+vscode-R does not ask again during `View()` or when reconnecting to an
+Interactive session. If an incompatible jdv is already loaded, restart R
+before using a newer copy.
+
+R Interactive installs jdv in a separate R process that inherits the vscode-R
+extension host's environment. Proxy and certificate settings made only in the
+R session through `.Renviron` or `.Rprofile` do not reach the installer. Set
+the required environment variables for the extension host, or let vscode-R
+install jdv from an R terminal that can reach your repository, using the same R
+version and platform, then restart R Interactive.
+
+When arf asks you to approve code sent to it, R Interactive's jdv check needs
+approval in the arf terminal within a minute; without it, vscode-R skips the
+offer. Starting the session may then ask for approval again. A jdv that takes
+too long to load can make R Interactive fail to start; restart it after
+removing or updating that copy.
+
+jdv reads the pages, sorts and filters in R.
 
 - Filters offer the operators that jdv defines for each column type.
-- Arrow tables, record batch readers, nanoarrow array streams and Polars data
-  frames are read as forward-only streams without converting them to data
-  frames. This requires the nanoarrow package, and these views cannot be sorted
-  or filtered.
+- Arrow tables, record batches, readers, datasets, and dplyr queries, as well as
+  Polars DataFrames, Series, and LazyFrames, open as forward-only streams.
+  These views cannot be sorted or filtered. They stay attached to the stream
+  they opened: assigning a new value to the variable does not update them, and
+  they have no **Follow** button. Arrow and Polars objects stream directly from
+  their packages. Only nanoarrow array streams require nanoarrow.
 - On R >= 4.6, `View(df)` follows the variable `df`: assigning a new value to it
-  updates the open view. Turn this off with `options(sess.dataviewer.track =
-  FALSE)` in R, or for R terminals with `r.session.viewers.trackVariables`; the
-  R option takes precedence.
-- When jdv cannot be used (for example, it is not installed or is already
-  connected to another viewer), or with `options(sess.dataviewer = "sess")`,
-  the built-in viewer described below is used.
+  updates the open view. **View** on a top-level Workspace item follows its
+  variable in the same way; nested items and forward-only streams do not. Turn
+  this off with `options(sess.dataviewer.track = FALSE)` in R, or for R
+  terminals with `r.session.viewers.trackVariables`; the R option takes
+  precedence. **Follow** in the viewer toolbar pauses and resumes following; it
+  appears only on views that follow a variable.
+- Workspace **View** opens the item without typing code into the R console, so
+  a `View()` function that you define yourself is not called. While an R
+  terminal is busy, it reports that R did not respond; the item may still open
+  when R finishes its current work.
 
 ### Table viewer
 
-The viewer loads rows on demand and applies column filters and sorting in R
-across the full table.
+The viewer loads rows on demand as you scroll and applies column filters and
+sorting in R across the full table. To page through the rows instead, set
+[`r.session.data.pageSize`](../configuration/extension-settings.md#data-viewer-settings)
+to a positive number.
 
 - **Columns** searches column names, shows or hides matching columns, and pins
   columns to either edge. Drag entries to reorder them. Row names stay pinned on
@@ -56,18 +96,15 @@ across the full table.
   viewer. Manually resized columns retain their widths while the remaining
   flexible columns share the space. Hover over a cell to see its full value.
 - Repeated `View()` calls for the same object refresh the existing tab and
-  retain the viewer's sizing mode, column layout, sorting, filters, and page
-  size when the column names, order, and types are unchanged. Refreshed data
-  starts on the first page. **Reset view** restores fit-width sizing, the
-  default layout, filters, sorting, and configured page size.
-
-<img width="1004" alt="image" src="https://user-images.githubusercontent.com/4662568/126723146-24b81ad9-44a8-402c-9d21-381ae36ed112.png">
+  retain the viewer's sizing mode, column layout, sorting, and filters when the
+  column names, order, and types are unchanged. With pagination enabled, they
+  also retain the page size. Refreshed data starts at the top. **Reset view**
+  restores fit-width sizing, the default layout, filters, sorting, and
+  configured page size.
 
 ### List viewer
 
 The list viewer supports collapsing nodes.
-
-<img width="1003" alt="image" src="https://user-images.githubusercontent.com/4662568/126723222-2eb9d3ad-5f80-41ed-a9a1-2b52f156e375.png">
 
 ## Plot viewer
 

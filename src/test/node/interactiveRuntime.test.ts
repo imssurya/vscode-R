@@ -1,10 +1,13 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
+import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { execFile, spawn } from 'child_process';
 import { promisify, stripVTControlCharacters } from 'util';
 import { randomUUID } from 'crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { disposeInteractiveJdvHostOnControlLoss } from '../../interactive/jdvAddress';
 import { arfRequest, discoverArf, probeArfSession } from '../../interactive/arf';
 import { SessionAgent } from '../../interactive/agentMain';
 import { AgentClient } from '../../interactive/client';
@@ -15,10 +18,10 @@ import {
     ExecutionRecord,
 } from '../../interactive/protocol';
 import { defaultStorage, installRuntime, nodeEnvironment } from '../../interactive/launcher';
+import { localEndpoint, listenLocal } from '../../interactive/transport';
 import { resolveExecutable } from '../../interactive/executable';
 import { hostNodeRuntime } from '../../interactive/nodeExecutable';
 import { HistoryPage } from '../../interactive/history';
-import { queryTablePage, TableColumn, tableSchema } from '../../interactive/tableQuery';
 import { AssetStorageStats, readAsset } from '../../interactive/assets';
 import { assertSvgTextVisible } from '../svgAssertions';
 import { rString } from '../../interactive/backends/rCode';
@@ -30,6 +33,7 @@ import {
     listRequest,
     queryJdvTablePage,
 } from '../../interactive/jdvTable';
+import { claimControl } from '../agentClaim';
 
 const run = promisify(execFile);
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -45,6 +49,8 @@ suite('Interactive real R runtime', function () {
     let client: AgentClient;
     let manifest: SessionManifest;
     let events: SessionEvent[];
+    let historyDirectory: string;
+    let startupJdvEnvironment: string | undefined;
 
     suiteSetup(async () => {
         temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'r-interactive-runtime-'));
@@ -99,8 +105,47 @@ suite('Interactive real R runtime', function () {
             maxOutputBytes: 1024 * 1024,
             maxJournalBytes: 16 * 1024 * 1024,
         };
+        let startupServer: http.Server | undefined;
+        if (this.currentTest?.title === 'prepares optional jdv before worker bootstrap') {
+            const transport = fs.mkdtempSync(path.join(os.tmpdir(), 'r-jdv-test-'));
+            const endpoint = localEndpoint(transport, 'startup');
+            const token = randomUUID();
+            const environmentFile = path.join(transport, 'environment.json');
+            config.jdvStartup = {
+                toolRoot: transport,
+                libraryHelper: path.resolve('R/tool-library.R'),
+                minimumVersion: '999.0.0',
+                offer: { endpoint, token, environmentFile },
+            };
+            startupServer = http.createServer((request, response) => {
+                request.resume();
+                request.on('end', () => {
+                    // R asks only when an install is needed, after writing its environment.
+                    if (request.headers.authorization === token) {
+                        startupJdvEnvironment = fs.readFileSync(environmentFile, 'utf8');
+                    }
+                    response.end();
+                });
+            });
+            startupServer.once('close', () =>
+                fs.rmSync(transport, { recursive: true, force: true }),
+            );
+            await listenLocal(startupServer, endpoint);
+        }
         agent = new SessionAgent(config);
-        manifest = await agent.start();
+        historyDirectory = path.join(temporary, 'arf-history', id);
+        const previousHistoryDirectory = process.env.ARF_HISTORY_DIR;
+        process.env.ARF_HISTORY_DIR = historyDirectory;
+        try {
+            manifest = await agent.start();
+        } finally {
+            startupServer?.close();
+            if (previousHistoryDirectory === undefined) {
+                delete process.env.ARF_HISTORY_DIR;
+            } else {
+                process.env.ARF_HISTORY_DIR = previousHistoryDirectory;
+            }
+        }
         client = new AgentClient(manifest);
         await client.connect();
         client.on('event', (event: SessionEvent) => events.push(event));
@@ -144,20 +189,23 @@ suite('Interactive real R runtime', function () {
             .map((event) => event.data.text)
             .join('');
     }
+    function rWaitForGate(gate: string): string {
+        return `local({
+    started <- Sys.time()
+    while (!file.exists(${rString(gate)})) {
+        if (difftime(Sys.time(), started, units = "secs") > 30) stop("The test did not open the gate")
+        Sys.sleep(0.02)
+    }
+})`;
+    }
 
-    /** The dataview registry serves inline previews when jdv is not used (or not installed). */
-    const legacyViewerTest = (name: string, body: (this: Mocha.Context) => Promise<void>): void => {
-        test(name, async function () {
-            await finished(await submit('options(sess.dataviewer = "sess")'));
-            try {
-                await body.call(this);
-            } finally {
-                await finished(await submit('options(sess.dataviewer = NULL)')).catch(
-                    () => undefined,
-                );
-            }
-        });
-    };
+    test('prepares optional jdv before worker bootstrap', () => {
+        assert.ok(startupJdvEnvironment);
+        // R writes text files with CRLF line endings on Windows.
+        const lines = startupJdvEnvironment.split(/\r?\n/);
+        assert.ok(lines.includes(`pid=${manifest.rPid}`));
+        assert.ok(lines.some((line) => line.startsWith('libraries=')));
+    });
 
     /** Whether the session's jdv loads and is a release that sess uses. */
     const jdvAvailable = async (): Promise<boolean> => {
@@ -166,30 +214,16 @@ suite('Interactive real R runtime', function () {
         return text(id).trim() === 'TRUE';
     };
 
-    test('an installed jdv older than the supported release keeps the sess viewer', async function () {
-        const id = await submit(
-            'cat(requireNamespace("jdv", quietly = TRUE) && !sess:::.jdv_supported())',
-        );
-        await finished(id);
-        if (text(id).trim() !== 'TRUE') {
-            this.skip();
-            return;
-        }
-        const display = await submit('data.frame(a = 1:3)');
+    test('prints tables and lists when jdv is unavailable', async () => {
+        const display = await submit(`
+            old <- sess:::.jdv_min_version
+            assignInNamespace(".jdv_min_version", "999.0.0", ns = "sess")
+            sess::display(data.frame(a = 1:3))
+            list(unavailable_preview = 42)
+        `);
         assert.strictEqual((await finished(display)).state, 'success');
-        const table = events.find(
-            (event) => event.executionId === display && event.data.kind === 'table',
-        );
-        assert.ok(table);
-        assert.ok(!isJdvOutput(table.data));
-        const page = await client.request<{ rows: Record<string, number>[] }>('inspect', {
-            method: 'dataview_page',
-            params: { view_id: table.data.viewId, startRow: 0, endRow: 3 },
-        });
-        assert.deepStrictEqual(
-            page.rows.map((row) => row['1']),
-            [1, 2, 3],
-        );
+        assert.match(text(display), /a\s+1\s+1/);
+        assert.match(text(display), /unavailable_preview/);
     });
 
     test('opens jdv from an Interactive cell and serves a page while R is idle', async function () {
@@ -211,21 +245,8 @@ suite('Interactive real R runtime', function () {
             viewTracking: () => undefined,
             disconnected: (_peer, reason) => rejectOpen(new Error(reason)),
         });
-        const onEvent = (event: SessionEvent): void => {
-            if (event.type !== 'clientRequest' || event.data.method !== 'jdv/address') {
-                return;
-            }
-            void client
-                .request('clientReply', {
-                    id: event.data.id,
-                    result: { address: host.address },
-                })
-                .catch((error) =>
-                    rejectOpen(error instanceof Error ? error : new Error(String(error))),
-                );
-        };
-        client.on('event', onEvent);
         try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             // Repeated strings keep the R fixture small while its encoded page exceeds the byte budget.
             const id = await submit(
                 'utils::View(data.frame(a = 1:300, b = rep(letters, length.out = 300), c = rep(strrep("x", 12000), 300), d = rep(strrep("y", 12000), 300)), "interactive jdv test")',
@@ -291,7 +312,7 @@ suite('Interactive real R runtime', function () {
                 assert.strictEqual(column.data.values[0], (index === 0 ? 'x' : 'y').repeat(12000));
             }
         } finally {
-            client.off('event', onEvent);
+            await claimControl(client).catch(() => undefined);
             host.dispose();
         }
     });
@@ -305,16 +326,6 @@ suite('Interactive real R runtime', function () {
         assert.match(text(id), /42/);
     });
 
-    function waitForGate(gate: string): string {
-        return `local({
-    started <- Sys.time()
-    while (!file.exists(${rString(gate)})) {
-        if (difftime(Sys.time(), started, units = "secs") > 30) stop("The test did not open the gate")
-        Sys.sleep(0.02)
-    }
-})`;
-    }
-
     test('streams output before completion and keeps one R environment', async () => {
         // R waits after the early output until the test has seen it, rather
         // than for a fixed time the test must resume within.
@@ -322,7 +333,7 @@ suite('Interactive real R runtime', function () {
         let id: string;
         try {
             id = await submit(`answer <- 42; cat("early λ🙂\\n")
-${waitForGate(gate)}
+${rWaitForGate(gate)}
 cat("late\\n"); answer`);
             await until(() => text(id).includes('early'));
             assert.ok(
@@ -461,8 +472,9 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
 
     test('cancels queued work without interrupting the running cell', async () => {
         const gate = path.join(temporary, `cancel-gate-${randomUUID()}`);
-        const running = await submit(waitForGate(gate));
+        let running: string;
         try {
+            running = await submit(`${rWaitForGate(gate)}; cat("running-finished")`);
             await until(() =>
                 events.some((event) => event.type === 'started' && event.executionId === running),
             );
@@ -476,6 +488,7 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
             fs.writeFileSync(gate, '');
         }
         assert.strictEqual((await finished(running)).state, 'success');
+        assert.match(text(running), /running-finished/);
     });
 
     test('R process exit finishes queued cells instead of leaving them pending forever', async () => {
@@ -841,77 +854,121 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
         params: Record<string, unknown>;
     }): Promise<Record<string, unknown>> => client.request('inspect', request);
 
-    test('jdv Arrow views send display-only totals for sized sources', async function () {
-        if (!(await jdvAvailable())) {
-            this.skip();
-            return;
-        }
-        const available = (
-            await run('Rscript', [
-                '--vanilla',
-                '-e',
-                "cat(requireNamespace('nanoarrow', quietly=TRUE), requireNamespace('arrow', quietly=TRUE))",
-            ])
-        ).stdout
-            .trim()
-            .split(/\s+/);
-        if (available[0] !== 'TRUE') {
-            this.skip();
-            return;
-        }
-        const sized = available[1] === 'TRUE';
-        const opened: { peer: JdvPeer; params: JsonObject }[] = [];
-        const host = await JdvHost.create({
-            viewOpen: (peer, params) => opened.push({ peer, params }),
-            viewClosed: () => undefined,
-            viewUpdateFailed: () => undefined,
-            viewTracking: () => undefined,
-            disconnected: () => undefined,
-        });
-        const onEvent = (event: SessionEvent): void => {
-            if (event.type === 'clientRequest' && event.data.method === 'jdv/address') {
-                void client.request('clientReply', {
-                    id: event.data.id,
-                    result: { address: host.address },
-                });
+    for (const { name, producer, source, sized = false, workspace = false } of [
+        {
+            name: 'Arrow Table',
+            producer: 'arrow',
+            source: 'arrow::Table$create(data.frame(a=1:3))',
+            sized: true,
+        },
+        {
+            name: 'Polars DataFrame',
+            producer: 'polars',
+            source: 'polars::pl$DataFrame(a=1:3)',
+            sized: true,
+        },
+        {
+            name: 'Polars LazyFrame from Workspace',
+            producer: 'polars',
+            source: 'polars::pl$DataFrame(a=1:3)$lazy()',
+            workspace: true,
+        },
+        {
+            name: 'nanoarrow stream',
+            producer: 'nanoarrow',
+            source: 'nanoarrow::as_nanoarrow_array_stream(data.frame(a=1:3))',
+        },
+    ]) {
+        test(`jdv streams rows from ${name}`, async function () {
+            if (!(await jdvAvailable())) {
+                this.skip();
+                return;
             }
-        };
-        client.on('event', onEvent);
-        try {
-            const source = sized
-                ? 'arrow::Table$create(data.frame(a=1:3))'
-                : 'nanoarrow::as_nanoarrow_array_stream(data.frame(a=1:3))';
-            const id = await submit(`utils::View(${source}, "Arrow count test")`);
-            assert.strictEqual((await finished(id)).state, 'success');
-            await until(() => opened.length > 0);
-            const { peer, params } = opened[0];
-            assert.strictEqual(params.access, 'sequential');
-            assert.strictEqual(params.nrow, null);
-            const hints = events.filter(
-                (event) => event.type === 'notification' && event.data.method === 'jdv/rowCount',
-            );
-            assert.strictEqual(hints.length, sized ? 1 : 0);
-            if (sized) {
-                assert.deepStrictEqual(hints[0].data.params, {
+            const available = await submit(`cat(requireNamespace("${producer}", quietly=TRUE))`);
+            assert.strictEqual((await finished(available)).state, 'success');
+            if (text(available).trim() !== 'TRUE') {
+                this.skip();
+                return;
+            }
+            const opened: { peer: JdvPeer; params: JsonObject }[] = [];
+            const host = await JdvHost.create({
+                viewOpen: (peer, params) => opened.push({ peer, params }),
+                viewClosed: () => undefined,
+                viewUpdateFailed: () => undefined,
+                viewTracking: () => undefined,
+                disconnected: () => undefined,
+            });
+            const hints: { method: string; params: Record<string, unknown> }[] = [];
+            const onHint = (method: string, params: Record<string, unknown>) => {
+                if (method === 'jdv/rowCount') {
+                    hints.push({ method, params });
+                }
+            };
+            client.on('hint', onHint);
+            try {
+                assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
+                const id = await submit(`source_for_view <- ${source}`);
+                assert.strictEqual((await finished(id)).state, 'success');
+                if (workspace) {
+                    assert.strictEqual(
+                        await inspect({
+                            method: 'workspace_view',
+                            params: { name: 'source_for_view' },
+                        }),
+                        true,
+                    );
+                } else {
+                    const view = await submit('utils::View(source_for_view, "Stream test")');
+                    assert.strictEqual((await finished(view)).state, 'success');
+                }
+                await until(() => opened.length > 0);
+                const { peer, params } = opened[0];
+                assert.strictEqual(params.access, 'sequential');
+                assert.strictEqual(params.nrow, null);
+                assert.strictEqual(params.title, workspace ? 'source_for_view' : 'Stream test');
+                if (sized) {
+                    await until(() => hints.length > 0);
+                    assert.deepStrictEqual(hints, [
+                        {
+                            method: 'jdv/rowCount',
+                            params: {
+                                view: params.view,
+                                generation: params.generation,
+                                nrow: 3,
+                                address: host.address,
+                            },
+                        },
+                    ]);
+                } else {
+                    assert.deepStrictEqual(hints, []);
+                }
+                // The hint is live only: neither the delivered events nor the
+                // journal files keep the listener address.
+                assert.ok(!JSON.stringify(events).includes(host.address));
+                const storage = path.join(root, manifest.id, manifest.generation);
+                const journals = fs.readdirSync(storage).filter((file) => file.endsWith('.jsonl'));
+                assert.ok(journals.length > 0);
+                for (const name of journals) {
+                    assert.ok(
+                        !fs.readFileSync(path.join(storage, name), 'utf8').includes(host.address),
+                        `${name} contains the jdv listener address`,
+                    );
+                }
+                const page = await peer.requestWithBody('stream/next', {
                     view: params.view,
                     generation: params.generation,
-                    nrow: 3,
-                    address: host.address,
+                    max_rows: 2,
                 });
+                assert.strictEqual((page.result as JsonObject).rows_seen, 2);
+                assert.strictEqual((page.result as JsonObject).done, false);
+                assert.ok(page.body);
+            } finally {
+                client.off('hint', onHint);
+                await claimControl(client).catch(() => undefined);
+                host.dispose();
             }
-            const page = await peer.requestWithBody('stream/next', {
-                view: params.view,
-                generation: params.generation,
-                max_rows: 2,
-            });
-            assert.strictEqual((page.result as JsonObject).rows_seen, 2);
-            assert.strictEqual((page.result as JsonObject).done, false);
-            assert.ok(page.body);
-        } finally {
-            client.off('event', onEvent);
-            host.dispose();
-        }
-    });
+        });
+    }
 
     test('inline tables page, sort and filter through one jdv handle per output', async function () {
         if (!(await jdvAvailable())) {
@@ -927,7 +984,6 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
         );
         assert.ok(table);
         assert.ok(isJdvOutput(table.data));
-        assert.strictEqual(table.data.fullViewId, undefined);
         assert.strictEqual(table.data.totalRows, 100);
         assert.strictEqual(table.data.sourceRows, 100);
         assert.strictEqual((table.data.rows as unknown[]).length, 20);
@@ -1157,6 +1213,7 @@ huge`);
             disconnected: () => undefined,
         });
         try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             const id = await submit('opened <- list(a=1, df=data.frame(z=1:3)); opened');
             assert.strictEqual((await finished(id)).state, 'success');
             const output = events.find(
@@ -1169,7 +1226,6 @@ huge`);
                     handle_id: output.data.handleId,
                     path: [{ type: 'index', index: 2 }],
                     title: 'Cell: List$df',
-                    address: host.address,
                 },
             });
             assert.strictEqual(viewer as unknown, true);
@@ -1207,25 +1263,22 @@ huge`);
         };
         const first = await createHost('first');
         const second = await createHost('second');
-        // Each client answers `jdv/address` with its own listener; the agent accepts
-        // only the controller's reply.
-        const answer =
-            (agentClient: AgentClient, host: JdvHost) =>
-            (event: SessionEvent): void => {
-                if (event.type === 'clientRequest' && event.data.method === 'jdv/address') {
-                    void agentClient
-                        .request('clientReply', {
-                            id: event.data.id,
-                            result: { address: host.address },
-                        })
-                        .catch(() => undefined);
-                }
-            };
-        client.on('event', answer(client, first));
-        const observer = new AgentClient(manifest);
+        const observer = new AgentClient(manifest, undefined, () =>
+            Promise.resolve({ address: second.address, dispose: () => undefined }),
+        );
+        const gate = path.join(root, `jdv-handoff-${randomUUID()}`);
+        let hadControl = client.control;
+        const disposeOnControlLoss = () => {
+            disposeInteractiveJdvHostOnControlLoss(hadControl, client.control, () =>
+                first.dispose(),
+            );
+            hadControl = client.control;
+        };
+        client.on('activity', disposeOnControlLoss);
         try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: first.address }), true);
             await observer.connect();
-            observer.on('event', answer(observer, second));
+            assert.strictEqual(observer.control, false);
             await observer.subscribe(0);
             const id = await submit(
                 'controlled <- list(df = data.frame(z = 1:3)); utils::View(controlled$df, "before handoff"); controlled',
@@ -1237,32 +1290,102 @@ huge`);
             );
             assert.ok(output);
 
-            // The first view after each handoff goes to the new controller, both
-            // from View() in a cell and from an inline output.
-            assert.strictEqual(await observer.request('claim', { force: true }), true);
-            const viewed = randomUUID();
-            await observer.request('submit', {
-                submission: { id: viewed, code: 'utils::View(controlled$df, "after handoff")' },
-            });
-            assert.strictEqual((await finished(viewed)).state, 'success');
-            assert.strictEqual(await openedAt('after handoff'), 'second');
+            const blocking = await submit(
+                `local({
+                    previous <- sess:::.sess_env$attach_jdv
+                    while (!file.exists(${rString(gate)})) Sys.sleep(0.02)
+                    deadline <- Sys.time() + 2
+                    while (identical(previous, sess:::.sess_env$attach_jdv) && Sys.time() < deadline) {
+                        later::run_now(0.02)
+                    }
+                    utils::View(controlled$df, "in flight")
+                })`,
+            );
+            await until(() =>
+                events.some((event) => event.executionId === blocking && event.type === 'started'),
+            );
+            const viewed = await submit('utils::View(controlled$df, "queued before handoff")');
+            assert.strictEqual(
+                (await client.request<ExecutionRecord>('execution', { id: viewed })).state,
+                'queued',
+            );
 
-            assert.strictEqual(await client.request('claim', { force: true }), true);
-            const reopened = await inspect({
+            assert.strictEqual(await observer.claim(true), true);
+            await until(() => !client.control);
+            fs.writeFileSync(gate, '');
+            assert.strictEqual((await finished(blocking)).state, 'success');
+            assert.strictEqual(await openedAt('in flight'), 'second');
+            assert.strictEqual((await finished(viewed)).state, 'success');
+            assert.strictEqual(await openedAt('queued before handoff'), 'second');
+
+            const reopened = await observer.request('inspect', {
                 method: 'jdv_open_viewer',
                 params: {
                     handle_id: output.data.handleId,
                     path: [{ type: 'index', index: 1 }],
-                    title: 'after handing back',
-                    address: first.address,
+                    title: 'explicit viewer after handoff',
                 },
             });
-            assert.strictEqual(reopened as unknown, true);
-            assert.strictEqual(await openedAt('after handing back'), 'first');
+            assert.strictEqual(reopened, true);
+            assert.strictEqual(await openedAt('explicit viewer after handoff'), 'second');
+            assert.strictEqual(
+                await observer.request('inspect', {
+                    method: 'workspace_view',
+                    params: { name: 'controlled', path: [{ kind: 'index', value: 1, name: 'df' }] },
+                }),
+                true,
+            );
+            assert.strictEqual(await openedAt('controlled$df'), 'second');
+            assert.ok(
+                !events.some(
+                    (event) =>
+                        event.type === 'clientRequest' && event.data.method === 'jdv/address',
+                ),
+            );
         } finally {
+            fs.writeFileSync(gate, '');
+            client.off('activity', disposeOnControlLoss);
             observer.close();
             first.dispose();
             second.dispose();
+        }
+    });
+
+    test('keeps the jdv listener address out of the managed arf history database', async () => {
+        const host = await JdvHost.create({
+            viewOpen: () => undefined,
+            viewClosed: () => undefined,
+            viewUpdateFailed: () => undefined,
+            viewTracking: () => undefined,
+            disconnected: () => undefined,
+        });
+        try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
+            const code = 'cat("history route regression")';
+            assert.strictEqual((await finished(await submit(code))).state, 'success');
+            await client.request('stop');
+            const history = new DatabaseSync(path.join(historyDirectory, 'r.db'), {
+                readOnly: true,
+            });
+            try {
+                const commands = history.prepare('SELECT command_line FROM history').all();
+                assert.ok(
+                    commands.some(
+                        ({ command_line }) =>
+                            String(command_line).includes('sess:::interactive_execute') &&
+                            String(command_line).includes('history route regression'),
+                    ),
+                    'arf should have written the dispatched wrapper to history',
+                );
+                for (const { command_line } of commands) {
+                    assert.ok(!String(command_line).includes(host.address));
+                    assert.ok(!String(command_line).includes('vscr-jdv-'));
+                }
+            } finally {
+                history.close();
+            }
+        } finally {
+            host.dispose();
         }
     });
 
@@ -1282,6 +1405,7 @@ huge`);
             disconnected: () => undefined,
         });
         try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             const id = await submit(
                 '`[[.review_list` <- function(x, i, ...) stop("review_list [[ called"); review <- structure(list(table=data.frame(z=1:3)), class="review_list"); outer <- list(review=review); outer',
             );
@@ -1301,7 +1425,6 @@ huge`);
                         { type: 'index', index: 1 },
                     ],
                     title: 'Cell: List$review$table',
-                    address: host.address,
                 },
             });
             assert.strictEqual(nested as unknown, true);
@@ -1319,7 +1442,6 @@ huge`);
                     handle_id: output.data.handleId,
                     path: [],
                     title: 'Interactive root',
-                    address: host.address,
                 },
             });
             assert.strictEqual(root as unknown, true);
@@ -1333,461 +1455,6 @@ huge`);
             host.dispose();
         }
     });
-
-    legacyViewerTest(
-        'data inspection preserves random draws and reproducible resampling across cells',
-        async () => {
-            const first = await submit(`set.seed(2026)
-expected <- replicate(100, mean(sample(mtcars$mpg, replace=TRUE)))
-set.seed(2026)
-head(mtcars)`);
-            assert.strictEqual((await finished(first)).state, 'success');
-            const second = await submit(`View(mtcars)
-sess::display(head(iris))
-actual <- replicate(100, mean(sample(mtcars$mpg, replace=TRUE)))
-stopifnot(identical(actual, expected))`);
-            assert.strictEqual((await finished(second)).state, 'success');
-            assert.strictEqual(
-                events.filter((event) => event.type === 'display' && event.data.kind === 'table')
-                    .length,
-                3,
-            );
-        },
-    );
-
-    legacyViewerTest(
-        'table pages retain their original data after reference-based cleaning and schema changes',
-        async function () {
-            if (
-                !(
-                    await run('Rscript', [
-                        '-e',
-                        'cat(requireNamespace("data.table", quietly=TRUE))',
-                    ])
-                ).stdout.includes('TRUE')
-            ) {
-                this.skip();
-            }
-            const id = await submit('dt <- data.table::data.table(id=1:50, value=1:50); dt');
-            assert.strictEqual((await finished(id)).state, 'success');
-            const table = events.find(
-                (event) => event.executionId === id && event.data.kind === 'table',
-            );
-            assert.ok(table);
-            await finished(
-                await submit(
-                    'dt[, value := value * 100]; data.table::setnames(dt, "value", "changed"); data.table::setorder(dt, -id)',
-                ),
-            );
-            const page = await client.request<{ rows: Record<string, number>[] }>('inspect', {
-                method: 'dataview_page',
-                params: {
-                    view_id: table.data.viewId,
-                    startRow: 20,
-                    endRow: 40,
-                },
-            });
-            assert.deepStrictEqual(
-                page.rows.map((row) => row['2']),
-                Array.from({ length: 20 }, (_, i) => i + 21),
-            );
-            const filtered = await client.request<{ rows: Record<string, number>[] }>('inspect', {
-                method: 'dataview_page',
-                params: {
-                    view_id: table.data.viewId,
-                    startRow: 0,
-                    endRow: 20,
-                    filterModel: { '2': { type: 'greaterThan', filter: 48 } },
-                    sortModel: [{ colId: '1', sort: 'desc' }],
-                },
-            });
-            assert.deepStrictEqual(
-                filtered.rows.map((row) => row['2']),
-                [50, 49],
-            );
-            const current = await submit(
-                'stopifnot(names(dt)[2] == "changed", dt$changed[1] == 5000)',
-            );
-            assert.strictEqual((await finished(current)).state, 'success');
-        },
-    );
-
-    legacyViewerTest(
-        'unclassed lists retain printable previews and lazy pages across reconnects',
-        async () => {
-            const id = await submit(
-                'x <- list(nested=list(value=c(1,2)), table=data.frame(id=1:2), "λ <tag>"); x',
-            );
-            assert.strictEqual((await finished(id)).state, 'success');
-            const output = events.find(
-                (event) => event.executionId === id && event.data.kind === 'list',
-            );
-            assert.ok(output);
-            const children = output.data.children as { label: string; has_children: boolean }[];
-            assert.deepStrictEqual(
-                children.map((child) => child.label),
-                ['$ nested', '$ table', '[[3]]'],
-            );
-            assert.strictEqual(children[0].has_children, true);
-            assert.match(String(output.data.printedText), /\$nested\$value/);
-            assert.ok(
-                !text(id).includes('$nested'),
-                'The rich list replaces automatic console printing',
-            );
-            const expected = await submit('print(x)');
-            await finished(expected);
-            assert.strictEqual(output.data.printedText, text(expected));
-            await finished(await submit('x$nested$value <- 99; invisible(NULL)'));
-            const page = await client.request<{ children: { str: string }[] }>('inspect', {
-                method: 'workspace_children',
-                params: {
-                    view_id: output.data.viewId,
-                    path: [1],
-                    start: 1,
-                },
-            });
-            assert.match(page.children[0].str, /1/);
-            assert.ok(!page.children[0].str.includes('99'));
-            const explicit = await submit(
-                'sess::display(list()); View(list(a=1)); structure(list(a=2), class="custom_list")',
-            );
-            assert.strictEqual((await finished(explicit)).state, 'success');
-            assert.strictEqual(
-                events.filter(
-                    (event) => event.executionId === explicit && event.data.kind === 'list',
-                ).length,
-                2,
-            );
-            assert.match(text(explicit), /custom_list/);
-            const large = await submit('as.list(seq_len(501))');
-            await finished(large);
-            const largeList = events.find(
-                (event) => event.executionId === large && event.data.kind === 'list',
-            );
-            assert.ok(largeList);
-            assert.strictEqual((largeList.data.children as unknown[]).length, 500);
-            assert.strictEqual(largeList.data.next_start, 501);
-            client.close();
-            await client.connect();
-            await client.subscribe(0);
-            assert.deepStrictEqual(
-                (await client.snapshot()).events.find((event) => event.seq === output.seq)?.data,
-                output.data,
-            );
-        },
-    );
-
-    legacyViewerTest('nested table viewers from separate list cells stay independent', async () => {
-        const lists: SessionEvent[] = [];
-        for (const value of [11, 21]) {
-            const id = await submit(
-                `list(nested=list(first=data.frame(value=${value}), second=data.frame(value=${value + 1})))`,
-            );
-            assert.strictEqual((await finished(id)).state, 'success');
-            const output = events.find(
-                (event) => event.executionId === id && event.data.kind === 'list',
-            );
-            assert.ok(output);
-            lists.push(output);
-        }
-        assert.notStrictEqual(lists[0].data.viewId, lists[1].data.viewId);
-
-        const openTable = async (output: SessionEvent, index: number): Promise<string> => {
-            const start = events.length;
-            assert.strictEqual(
-                await client.request('inspect', {
-                    method: 'listview_view',
-                    params: {
-                        view_id: output.data.viewId,
-                        path: [1],
-                        index,
-                    },
-                }),
-                true,
-            );
-            await until(() => events.slice(start).some((event) => event.type === 'viewer'));
-            const event = events.slice(start).find((event) => event.type === 'viewer');
-            assert.ok(event);
-            const params = event.data.params as { source: string; title: string; view_id: string };
-            assert.strictEqual(params.source, 'table');
-            assert.strictEqual(params.title, `List$nested$${index === 1 ? 'first' : 'second'}`);
-            return params.view_id;
-        };
-        const tableValue = async (viewId: string): Promise<number> => {
-            const page = await client.request<{ rows: Record<string, number>[] }>('inspect', {
-                method: 'dataview_page',
-                params: { view_id: viewId, startRow: 0, endRow: 1 },
-            });
-            return page.rows[0]['1'];
-        };
-
-        const first = await openTable(lists[0], 1);
-        const second = await openTable(lists[1], 1);
-        assert.notStrictEqual(first, second, 'Each list cell owns its nested table viewer');
-        assert.strictEqual(await tableValue(first), 11);
-        assert.strictEqual(await tableValue(second), 21);
-        assert.strictEqual(
-            await openTable(lists[0], 2),
-            first,
-            'Tables within one list reuse its viewer',
-        );
-        assert.strictEqual(await tableValue(first), 12);
-        assert.strictEqual(
-            await tableValue(second),
-            21,
-            'Opening another table in the first cell preserves the second',
-        );
-        assert.strictEqual(await openTable(lists[1], 2), second);
-        assert.strictEqual(await tableValue(second), 22);
-        assert.strictEqual(
-            await tableValue(first),
-            12,
-            'The first cell remains independently browsable',
-        );
-    });
-
-    legacyViewerTest(
-        'huge tables keep bounded snapshots and page the full data without materializing it',
-        async () => {
-            const id = await submit(`n <- 832976871L
-huge <- structure(rep(list(seq_len(n)), 23L), names=paste0("x", 1:23),
-                  class="data.frame", row.names=c(NA_integer_, -n))
-huge`);
-            assert.strictEqual((await finished(id)).state, 'success');
-            const table = events.find(
-                (event) => event.executionId === id && event.data.kind === 'table',
-            );
-            assert.ok(table);
-            assert.strictEqual(table.data.totalRows, 1000);
-            assert.strictEqual(table.data.sourceRows, 832976871);
-            assert.notStrictEqual(table.data.fullViewId, table.data.viewId);
-            assert.match(String(table.data.printedText), /first 1,000 of 832,976,871/);
-            const last = await client.request<{
-                rows: Record<string, number>[];
-                totalRows: number;
-            }>('inspect', {
-                method: 'dataview_page',
-                params: {
-                    view_id: table.data.fullViewId,
-                    startRow: 832976870,
-                    endRow: 832976871,
-                },
-            });
-            assert.strictEqual(last.totalRows, 832976871);
-            assert.strictEqual(last.rows[0]['23'], 832976871);
-            const inline = await queryTablePage(
-                table.data,
-                { start: 832976860, live: true, refresh: true },
-                (request) => client.request('inspect', request),
-            );
-            assert.strictEqual(inline.startRow, 832976860);
-            assert.strictEqual((inline.rows as unknown[]).length, 11);
-            assert.strictEqual((inline.rows as Record<string, number>[])[10]['23'], 832976871);
-            client.close();
-            await client.connect();
-            await client.subscribe(0);
-            const restored = (await client.snapshot()).events.find(
-                (event) => event.seq === table.seq,
-            );
-            assert.strictEqual(restored?.data.fullViewId, table.data.fullViewId);
-            assert.strictEqual(restored?.data.sourceRows, table.data.sourceRows);
-        },
-    );
-
-    legacyViewerTest(
-        'large data.table snapshots stay stable while full-view queries refresh after reference edits',
-        async function () {
-            if (
-                !(
-                    await run('Rscript', [
-                        '-e',
-                        'cat(requireNamespace("data.table", quietly=TRUE))',
-                    ])
-                ).stdout.includes('TRUE')
-            ) {
-                this.skip();
-            }
-            const id = await submit('dt <- data.table::data.table(id=1:2000, value=1:2000); dt');
-            assert.strictEqual((await finished(id)).state, 'success');
-            const table = events.find(
-                (event) => event.executionId === id && event.data.kind === 'table',
-            );
-            assert.ok(table);
-            const query = {
-                method: 'dataview_page',
-                params: {
-                    view_id: table.data.fullViewId,
-                    startRow: 0,
-                    endRow: 2,
-                    sortModel: [{ colId: '2', sort: 'desc' }],
-                },
-            };
-            const before = await client.request<{ rows: Record<string, number>[] }>(
-                'inspect',
-                query,
-            );
-            assert.deepStrictEqual(
-                before.rows.map((row) => row['2']),
-                [2000, 1999],
-            );
-            await finished(
-                await submit(
-                    'data.table::set(dt, j="value", value=-seq_len(2000L)); stop("after mutation")',
-                ),
-            );
-            const after = await client.request<{ rows: Record<string, number>[] }>(
-                'inspect',
-                query,
-            );
-            assert.deepStrictEqual(
-                after.rows.map((row) => row['2']),
-                [-1, -2],
-            );
-            await finished(await submit('data.table::setnames(dt, "value", "changed")'));
-            await assert.rejects(client.request('inspect', query), /Reopen Data viewer/);
-            await client.request('inspect', {
-                method: 'dataview_init',
-                params: { view_id: table.data.fullViewId },
-            });
-            const refreshed = await client.request<{ rows: Record<string, number>[] }>(
-                'inspect',
-                query,
-            );
-            assert.deepStrictEqual(
-                refreshed.rows.map((row) => row['2']),
-                [-1, -2],
-            );
-            const saved = await client.request<{
-                rows: Record<string, number>[];
-                totalRows: number;
-            }>('inspect', {
-                method: 'dataview_page',
-                params: {
-                    view_id: table.data.viewId,
-                    startRow: 980,
-                    endRow: 1020,
-                },
-            });
-            assert.strictEqual(saved.totalRows, 1000);
-            assert.strictEqual(saved.rows.length, 20);
-            assert.strictEqual(saved.rows[19]['2'], 1000);
-        },
-    );
-
-    legacyViewerTest(
-        'inline full-table queries sort, filter, widen pages and recover after schema edits',
-        async function () {
-            if (
-                !(
-                    await run('Rscript', [
-                        '-e',
-                        'cat(requireNamespace("data.table", quietly=TRUE))',
-                    ])
-                ).stdout.includes('TRUE')
-            ) {
-                this.skip();
-            }
-            const id = await submit(
-                'dt <- data.table::data.table(id=1:2000, name=rep(c("a", "b"), 1000), date=as.Date("2026-01-01")+0:1999, flag=rep(c(TRUE, FALSE),1000)); dt',
-            );
-            assert.strictEqual((await finished(id)).state, 'success');
-            const table = events.find(
-                (event) => event.executionId === id && event.data.kind === 'table',
-            );
-            assert.ok(table);
-            const schema = tableSchema(table.data.columns as TableColumn[]);
-            const inspect = (request: {
-                method: string;
-                params: Record<string, unknown>;
-            }): Promise<Record<string, unknown>> => client.request('inspect', request);
-            const filters = {
-                '2': { type: 'equals', filter: 'a' },
-                '4': { type: 'true' },
-                '3': { type: 'greaterThan', filter: '2026-01-01' },
-            };
-            const query = {
-                start: 0,
-                size: 50,
-                refresh: true,
-                schema,
-                sortModel: [{ colId: '1', sort: 'desc' }],
-                filterModel: filters,
-            };
-            const result = await queryTablePage(table.data, query, inspect);
-            assert.strictEqual(
-                result.queryReset,
-                false,
-                JSON.stringify({ schema, columns: result.columns }),
-            );
-            assert.strictEqual(result.totalRows, 999);
-            assert.strictEqual((result.rows as unknown[]).length, 50);
-            assert.strictEqual((result.rows as Record<string, number>[])[0]['1'], 1999);
-            const finalPage = await queryTablePage(
-                table.data,
-                { ...query, refresh: false, live: true, start: 950 },
-                inspect,
-            );
-            assert.strictEqual((finalPage.rows as unknown[]).length, 49);
-            assert.strictEqual((finalPage.rows as Record<string, number>[])[48]['1'], 3);
-            await finished(await submit('data.table::setnames(dt, "id", "renamed")'));
-            const refreshed = await queryTablePage(table.data, query, inspect);
-            assert.strictEqual(refreshed.queryReset, true);
-            assert.strictEqual(refreshed.totalRows, 2000);
-            assert.strictEqual((refreshed.columns as TableColumn[])[1].headerName, 'renamed');
-            const saved = await queryTablePage(table.data, { start: 0 }, inspect);
-            assert.strictEqual(saved.live, false);
-            assert.strictEqual((saved.columns as TableColumn[])[1].headerName, 'id');
-            assert.strictEqual((saved.rows as Record<string, number>[])[0]['1'], 1);
-        },
-    );
-
-    // With jdv, an explicit View() opens the Data Viewer instead of an inline table.
-    legacyViewerTest(
-        'data.table reference assignments stay quiet while explicit results and display remain visible',
-        async function () {
-            if (
-                !(
-                    await run('Rscript', [
-                        '-e',
-                        'cat(requireNamespace("data.table", quietly=TRUE))',
-                    ])
-                ).stdout.includes('TRUE')
-            ) {
-                this.skip();
-            }
-            const setup = await submit('dt <- data.table::data.table(x=1:3)');
-            await finished(setup);
-            for (const code of ['dt[, x := 99]', 'data.table::set(dt, j="x", value=1:3)']) {
-                const id = await submit(code);
-                assert.strictEqual((await finished(id)).state, 'success');
-                assert.ok(
-                    !events.some((event) => event.executionId === id && event.type === 'display'),
-                );
-                assert.strictEqual(text(id), '');
-            }
-            for (const code of [
-                'dt',
-                'dt[, x := 4:6][]',
-                'sess::display(dt[, x := 7:9])',
-                'View(dt)',
-            ]) {
-                const id = await submit(code);
-                assert.strictEqual((await finished(id)).state, 'success');
-                assert.strictEqual(
-                    events.filter(
-                        (event) => event.executionId === id && event.data.kind === 'table',
-                    ).length,
-                    1,
-                );
-            }
-            const explicit = await submit('print(dt[, x := 10:12])');
-            await finished(explicit);
-            assert.match(text(explicit), /10/);
-            assert.ok(
-                !events.some((event) => event.executionId === explicit && event.type === 'display'),
-            );
-        },
-    );
 
     test('respects warning suppression and warnings-as-errors during model fitting', async () => {
         for (const warn of [-1, 0, 1, 2]) {
@@ -1856,50 +1523,6 @@ dt`);
         );
     });
 
-    legacyViewerTest('retains rich tables, plot assets, and structured errors', async () => {
-        const id = await submit(
-            'plot(1:3); data.frame(x=1:3, label=c("a", "b", "c")); stop("expected error")',
-        );
-        assert.strictEqual((await finished(id)).state, 'error');
-        const displays = events.filter(
-            (event) => event.executionId === id && event.type === 'display',
-        );
-        assert.ok(displays.some((event) => event.data.kind === 'table'));
-        assert.ok(
-            displays.some((event) => event.data.kind === 'plot' || event.data.kind === 'image'),
-        );
-        assert.ok(
-            events.some(
-                (event) =>
-                    event.executionId === id &&
-                    event.type === 'condition' &&
-                    String(event.data.message).includes('expected error'),
-            ),
-        );
-        const table = displays.find((event) => event.data.kind === 'table')!;
-        const page = await client.request<{ rows: unknown[] }>('inspect', {
-            method: 'dataview_page',
-            params: {
-                view_id: table.data.viewId,
-                startRow: 1,
-                endRow: 3,
-                sortModel: [],
-                filterModel: {},
-            },
-        });
-        assert.strictEqual(page.rows.length, 2);
-        const plot = displays.find((event) => event.data.kind === 'plot');
-        if (plot) {
-            assert.match(
-                Buffer.from(
-                    await client.request<string>('asset', { id: plot.data.svg }),
-                    'base64',
-                ).toString(),
-                /<svg/,
-            );
-        }
-    });
-
     test('condition traces retain user calls without worker or transport scaffolding', async () => {
         const id = await submit(
             'live_outer <- function() live_inner(); live_inner <- function() stop("nested failure"); live_outer()',
@@ -1936,70 +1559,6 @@ dt`);
             'Keep user functions even when their name matches an evaluation helper',
         );
     });
-
-    legacyViewerTest(
-        'retains R numeric formatting in previews and pages while preserving raw precision',
-        async () => {
-            const id = await submit(
-                'options(digits=7, scipen=0, OutDec="."); numeric_table <- data.frame(price_per_carat=rep(c(326/0.23, 326/0.21, 1400), 8)); numeric_table',
-            );
-            assert.strictEqual((await finished(id)).state, 'success');
-            const table = events.find(
-                (event) =>
-                    event.executionId === id &&
-                    event.type === 'display' &&
-                    event.data.kind === 'table',
-            );
-            assert.ok(table);
-            const labels = table.data.formattedColumns as Record<string, string[]>;
-            assert.deepStrictEqual(labels['1'].slice(0, 3), ['1417.391', '1552.381', '1400.000']);
-            assert.strictEqual(labels['1'].length, 20);
-            const first = (table.data.rows as Record<string, number>[])[0]['1'];
-            assert.ok(Math.abs(first - 326 / 0.23) < 1e-10);
-            const page = await client.request<{
-                rows: Record<string, number>[];
-                formattedColumns: Record<string, string[]>;
-            }>('inspect', {
-                method: 'dataview_page',
-                params: {
-                    view_id: table.data.viewId,
-                    startRow: 20,
-                    endRow: 24,
-                    formatNumbers: true,
-                },
-            });
-            assert.deepStrictEqual(page.formattedColumns['1'], [
-                '1400.000',
-                '1417.391',
-                '1552.381',
-                '1400.000',
-            ]);
-            assert.strictEqual(page.rows[1]['1'], first);
-            await finished(await submit('options(digits=4, scipen=999, OutDec=",")'));
-            const localized = await client.request<{ formattedColumns: Record<string, string[]> }>(
-                'inspect',
-                {
-                    method: 'dataview_page',
-                    params: {
-                        view_id: table.data.viewId,
-                        startRow: 1,
-                        endRow: 2,
-                        formatNumbers: true,
-                    },
-                },
-            );
-            assert.deepStrictEqual(localized.formattedColumns['1'], ['1552']);
-            const formatted = await submit('data.frame(value = 1.23456789)');
-            await finished(formatted);
-            const display = events.find(
-                (event) => event.executionId === formatted && event.data.kind === 'table',
-            );
-            assert.ok(display);
-            assert.deepStrictEqual(display.data.formattedColumns, { '1': ['1,235'] });
-            const saved = (await client.snapshot()).events.find((event) => event.seq === table.seq);
-            assert.deepStrictEqual(saved?.data.formattedColumns, labels);
-        },
-    );
 
     test('bounds large Unicode output without corrupting it or disconnecting R', async () => {
         const id = await submit('cat(strrep("λ🙂", 900000))');
@@ -2068,12 +1627,12 @@ dt`);
             const next = await submit('queue_value');
             await finished(next);
             assert.match(text(next), /7/);
-            assert.strictEqual(await observer.request('claim', { force: true }), true);
+            assert.strictEqual(await claimControl(observer, { force: true }), true);
             await assert.rejects(
                 client.request('submit', { submission: { id: randomUUID(), code: '1' } }),
                 /observing/,
             );
-            await client.request('claim', { force: true });
+            await claimControl(client, { force: true });
         } finally {
             observer.close();
         }
@@ -3198,6 +2757,7 @@ ggplot(diamonds, aes(x = carat, y = price, color = cut)) +
         });
         let adopted: SessionAgent | undefined;
         let connection: AgentClient | undefined;
+        let viewerHost: JdvHost | undefined;
         try {
             const endpoint = await new Promise<string>((resolve, reject) => {
                 let buffer = '';
@@ -3301,6 +2861,43 @@ ggplot(diamonds, aes(x = carat, y = price, color = cut)) +
                 );
                 return id;
             };
+
+            const supportsJdv = await completed('cat(sess:::.jdv_supported())');
+            if (
+                observed.some(
+                    (event) =>
+                        event.executionId === supportsJdv &&
+                        event.type === 'stream' &&
+                        String(event.data.text).includes('TRUE'),
+                )
+            ) {
+                const opened: unknown[] = [];
+                viewerHost = await JdvHost.create({
+                    viewOpen: (_peer, params) => opened.push(params.title),
+                    viewClosed: () => undefined,
+                    viewUpdateFailed: () => undefined,
+                    viewTracking: () => undefined,
+                    disconnected: () => undefined,
+                });
+                assert.strictEqual(
+                    await claimControl(connection, { jdvAddress: viewerHost.address }),
+                    true,
+                );
+                await completed('utils::View(data.frame(a = 1:3), "adopted jdv")');
+                await waitFor(() => opened.includes('adopted jdv'));
+                await arfRequest(endpoint, 'evaluate', {
+                    code: 'utils::View(data.frame(a = 1:3), "adopted outside a cell")',
+                    visible: true,
+                });
+                await waitFor(() => opened.includes('adopted outside a cell'));
+                assert.ok(
+                    !observed.some(
+                        (event) =>
+                            event.type === 'clientRequest' && event.data.method === 'jdv/address',
+                    ),
+                );
+                await claimControl(connection);
+            }
             const rich = await completed(
                 'cat("adopted stdout"); cat("adopted stderr", file=stderr()); head(iris); plot(1:3)',
             );
@@ -3448,6 +3045,7 @@ lockBinding(".interactive_plot_context", ns)
             await waitFor(() => child.exitCode !== null || child.signalCode !== null);
             assert.strictEqual((await connection.snapshot()).manifest.status, 'exited');
         } finally {
+            viewerHost?.dispose();
             connection?.close();
             await adopted?.close();
             child.kill();
