@@ -1,3 +1,4 @@
+import * as http from 'http';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -8,18 +9,21 @@ import {
     BackendCapabilities,
     BackendEvent,
     ClientReply,
+    type DispatchOptions,
     DispatchNotSentError,
     InputReply,
     InspectionRequest,
     ResizePlotRequest,
     SessionBackend,
     socketInspectionMethod,
+    VIEWER_OPENING_METHODS,
 } from '../backend';
-import { SessBridge } from './sessBridge';
+import { SessBridge, SessRequestTimeoutError } from './sessBridge';
+import { WORKSPACE_VIEW_LATE_MESSAGE } from '../../sessProtocol';
 import { SessGraphics } from './sessGraphics';
 import { Arf } from './arf';
 import { rString } from './rCode';
-import { exposeInspectionExpression } from './arfInspection';
+import { exposeInspectionExpression, InspectionError } from './arfInspection';
 
 export interface SessOptions {
     frontend: 'r' | 'arf';
@@ -79,6 +83,9 @@ export class SessBackend implements SessionBackend {
             inspectionDeadline: options.ownership === 'managed',
             interrupt: true,
             jgd: false,
+            // Settled when R is ready. Always reported, so that clients can
+            // tell an agent from an earlier release, which omits it.
+            jdv: false,
             plotResize: false,
             restart: options.ownership === 'managed',
         };
@@ -141,6 +148,7 @@ export class SessBackend implements SessionBackend {
             event = { ...event, executionId: this.current };
         }
         if (event.type === 'exit') {
+            this.startupJdv.abort();
             this.graphics.flush();
             this.graphics.dispose();
         }
@@ -151,6 +159,84 @@ export class SessBackend implements SessionBackend {
     start(): Promise<void> {
         return (this.startup ??= this.startRuntime());
     }
+    private readonly startupJdv = new AbortController();
+
+    private async prepareJdv(): Promise<string> {
+        const setup = this.settings.jdvStartup;
+        if (!setup) {
+            return '';
+        }
+        const loadEnvironment = `base::local({tools <- base::new.env(); base::sys.source(${rString(setup.libraryHelper)}, envir=tools);`;
+        const toolArgs = `"jdv",${rString(setup.minimumVersion)},${rString(setup.toolRoot)}`;
+        if (setup.offer) {
+            await this.offerJdv(setup.offer, loadEnvironment, toolArgs);
+        }
+        return `${loadEnvironment}
+            tools$tool_library_load(${toolArgs})});
+        `;
+    }
+
+    /** Ask the extension host to offer jdv if R reports that it needs one. */
+    private async offerJdv(
+        offer: NonNullable<NonNullable<AgentSettings['jdvStartup']>['offer']>,
+        loadEnvironment: string,
+        toolArgs: string,
+    ): Promise<void> {
+        try {
+            const { install, detached } = await this.frontend.startupCheck(
+                `${loadEnvironment}
+                selected <- tools$tool_library_check(${toolArgs});
+                install <- base::isTRUE(selected$install_required);
+                if (install) {
+                    encode <- function(value) base::vapply(base::enc2utf8(base::as.character(value)), utils::URLencode, "", reserved=TRUE, repeated=TRUE, USE.NAMES=FALSE);
+                    line <- function(key, value) if (base::length(value)) base::paste0(key, "=", encode(value)) else base::character();
+                    base::writeLines(base::c(
+                        line("pid", base::Sys.getpid()), line("rHome", base::R.home()),
+                        line("libraries", base::.libPaths()), line("repos", base::Filter(base::Negate(base::is.na), base::unname(base::getOption("repos")))),
+                        line("packageType", base::getOption("pkgType")),
+                        line("runtime", base::paste0(base::R.version$platform, "|", base::R.version$major, ".", base::strsplit(base::R.version$minor, ".", fixed=TRUE)[[1L]][1L]))
+                    ), ${rString(offer.environmentFile)}, useBytes=TRUE)
+                };
+                base::cat(base::ifelse(install, "TRUE", "FALSE"))})`,
+            );
+            const signal = AbortSignal.any([this.startupJdv.signal, detached]);
+            if (install && !signal.aborted) {
+                const body = '{}';
+                await new Promise<void>((resolve, reject) => {
+                    const request = http.request(
+                        {
+                            socketPath: offer.endpoint,
+                            method: 'POST',
+                            path: '/',
+                            headers: {
+                                authorization: offer.token,
+                                'content-length': Buffer.byteLength(body),
+                            },
+                            // Aborting ends the offer in the extension host, which then
+                            // neither installs nor saves a dismissal.
+                            signal,
+                        },
+                        (response) => {
+                            response.resume();
+                            response.once('end', resolve);
+                            response.once('error', reject);
+                        },
+                    );
+                    request.once('error', reject);
+                    request.setTimeout(540_000, () => {
+                        request.destroy(new Error('jdv startup preparation timed out'));
+                    });
+                    request.end(body);
+                });
+            }
+        } catch (error) {
+            this.emit({
+                type: 'warning',
+                message: `Optional jdv preparation was skipped: ${String(error)}`,
+            });
+        }
+    }
+
     private async startRuntime(): Promise<void> {
         await this.bridge.start();
         if (this.closed) {
@@ -162,6 +248,7 @@ export class SessBackend implements SessionBackend {
             { ...process.env, SESS_ENDPOINT: this.bridge.endpoint, JGD_SOCKET: '' },
             exposeInspectionExpression(this.options.library),
         );
+        const loadJdv = await this.prepareJdv();
         const hostLibraries = await this.graphics.start(async () => {
             const { libraryPaths, rHome } = await this.frontend.rEnvironment();
             return {
@@ -194,12 +281,20 @@ export class SessBackend implements SessionBackend {
         const support = hostLibraries
             ? `support_libraries=c(${hostLibraries.map(rString).join(',')})`
             : `host_library_env=c(${libraryEnv.join(',')})`;
+        // TODO: Loading jdv shares bootstrap's 30-second deadline, so a jdv whose
+        // .onLoad stalls fails Interactive startup. Bound the optional load on
+        // its own so that mandatory initialisation can still start and finish.
+        // A separate request alone is not enough while R is still in .onLoad.
         const code =
+            `base::tryCatch({${loadJdv}}, error=function(e) base::message("Could not load optional jdv: ", base::conditionMessage(e))); ` +
             `base::source(${rString(path.join(this.options.resources, 'interactive-worker.R'))}, local=base::new.env(parent=base::baseenv()))$value(` +
             `${rString(this.options.library)}, ${rString(bootstrap)}, ${support}, managed=${this.ownership === 'managed' ? 'TRUE' : 'FALSE'})`;
         await this.frontend.bootstrap(code);
     }
-    async dispatch(submission: Submission, options?: { signal?: AbortSignal }): Promise<void> {
+    setJdvRoute(revision: number, address?: string): void {
+        this.bridge.setJdvRoute(revision, address);
+    }
+    async dispatch(submission: Submission, options?: DispatchOptions): Promise<void> {
         await this.startup;
         if (this.closed) {
             throw new Error('Backend is disposed');
@@ -209,7 +304,19 @@ export class SessBackend implements SessionBackend {
         this.stderrFlushed = false;
         this.outputDrained = false;
         try {
-            await this.frontend.dispatch(submission, options?.signal);
+            // A route that R failed to apply earlier is tried once more per dispatch.
+            // If sess stops answering while arf still runs cells, every cell then
+            // waits for the route request to time out (10 seconds) before it runs.
+            // A retry interval per failed revision would avoid repeating that wait.
+            let retry = true;
+            await this.frontend.dispatch(submission, options?.signal, {
+                pending: (signal) => {
+                    const pending = this.bridge.pendingJdvRoute(signal, retry);
+                    retry = false;
+                    return pending;
+                },
+                revision: () => this.bridge.jdvRouteRevision(),
+            });
         } catch (error) {
             if (error instanceof DispatchNotSentError) {
                 this.current = undefined;
@@ -221,12 +328,79 @@ export class SessBackend implements SessionBackend {
             this.finish(this.completion);
         }
     }
-    inspect(request: InspectionRequest): Promise<unknown> {
+    async inspect(request: InspectionRequest): Promise<unknown> {
+        if (VIEWER_OPENING_METHODS.has(request.method)) {
+            // These open a viewer at the route R has applied, so they first
+            // wait for R to apply the latest one. Over arf they run
+            // independently of the sess socket, and over the socket a route
+            // that R rejected would still leave the previous one in place.
+            // The wait counts towards the time the request has to start.
+            const startBy = request.startBy ?? Date.now() + (request.timeout ?? 5000);
+            request = { ...request, startBy };
+            await this.untilJdvRouteApplied(startBy);
+            if (Date.now() >= startBy) {
+                throw new InspectionError(
+                    'queue_timeout',
+                    `R inspection '${request.method}' waited for the jdv viewer route past its start deadline`,
+                );
+            }
+            // TODO: This is the last check before the request leaves the agent.
+            // A viewer open that then waits in R's queue still runs after another
+            // window takes control and R applies the new route, so it opens in
+            // that window. Carry the lease revision the request was accepted under
+            // to R, and have R open the viewer only while its route still matches.
+            if (request.current && !request.current()) {
+                throw new Error('Control of the session changed before the viewer could open');
+            }
+            if (!this.bridge.jdvRouteApplied()) {
+                // R may still hold the route of a window that lost control.
+                throw new Error('R has not applied the current jdv viewer route; try again');
+            }
+        }
+        if (request.method === 'workspace_view') {
+            const route = this.bridge.workspaceJdvRoute();
+            if (route) {
+                request = {
+                    ...request,
+                    params: {
+                        ...request.params,
+                        jdv_revision: route.revision,
+                        jdv_address: route.address,
+                    },
+                };
+            }
+        }
         // An adopted session that does not publish the handlers keeps the socket,
         // as do the methods that are never published.
-        return this.frontend.callsInspection() && !socketInspectionMethod(request.method)
-            ? this.frontend.inspect(request)
-            : this.bridge.request(request.method, request.params, request.timeout ?? 5000);
+        if (this.frontend.callsInspection() && !socketInspectionMethod(request.method)) {
+            return this.frontend.inspect(request);
+        }
+        const method = request.method;
+        return this.bridge
+            .request(method, request.params, request.timeout ?? 5000)
+            .catch((error: unknown) => {
+                // Errors reach the extension host as text, so say here that a
+                // Workspace item can still open later.
+                throw method === 'workspace_view' && error instanceof SessRequestTimeoutError
+                    ? new Error(WORKSPACE_VIEW_LATE_MESSAGE)
+                    : error;
+            });
+    }
+    private async untilJdvRouteApplied(startBy: number): Promise<void> {
+        // A route that R failed to apply is tried once more per open.
+        let pending = this.bridge.pendingJdvRoute(undefined, true);
+        while (pending && Date.now() < startBy) {
+            let timer: NodeJS.Timeout | undefined;
+            const expired = new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, startBy - Date.now());
+            });
+            try {
+                await Promise.race([pending, expired]);
+            } finally {
+                clearTimeout(timer);
+            }
+            pending = this.bridge.pendingJdvRoute();
+        }
     }
     replyInput(_reply: InputReply): Promise<void> {
         return Promise.reject(
@@ -244,6 +418,7 @@ export class SessBackend implements SessionBackend {
     }
     async stop(options?: { force?: boolean }): Promise<void> {
         // Stop may arrive after the control endpoint opens but before R is spawned.
+        this.startupJdv.abort();
         await this.startup;
         await this.frontend.stop(options?.force);
     }
@@ -256,6 +431,7 @@ export class SessBackend implements SessionBackend {
     }
     private async disposeRuntime(): Promise<void> {
         this.closed = true;
+        this.startupJdv.abort();
         this.listeners.clear();
         this.orderedOutput = [];
         this.orderedEvents.clear();
@@ -294,6 +470,7 @@ export class SessBackend implements SessionBackend {
                 }
                 break;
             case 'ready':
+                this.capabilities.jdv = message.jdv === true;
                 this.frontend.ready = true;
                 this.capabilities.inspectionDeadline = this.frontend.callsInspection();
                 this.emit({
@@ -463,7 +640,7 @@ export class SessBackend implements SessionBackend {
             this.emit({ type: 'workspaceChanged' });
         } else {
             this.emit({
-                type: method === 'dataview' ? 'viewer' : 'notification',
+                type: 'notification',
                 method,
                 params,
                 executionId,
