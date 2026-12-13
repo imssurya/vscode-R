@@ -68,6 +68,24 @@ R sinks, frontend styling, and forked workers cannot rewrite those frames. A
 server reply timeout after execution started does not cancel R; its events still
 establish completion. Other transport failures remain ambiguous without retries.
 
+The editor registers its jdv listener with its control claim. The agent sends the
+current lease's address to R over SessBridge and clears it when the lease ends
+or the listener disconnects. R acknowledges each update, and the agent waits
+for the current acknowledgement before writing a queued cell to arf. If R
+rejects an update or does not acknowledge it in time while sess stays
+connected, the cell still runs: it carries the revision of the route it
+expects, and R opens no viewer from it until it has applied that revision or a
+later one. Explicit viewer opens refuse a route that R has not applied. Code
+outside a cell, such as input at an adopted arf console, has no such check.
+Row-count hints name the listener they belong to, so the agent sends them live
+to the window that owns it and never journals them. Workspace
+and list-view opens, which can reach R over arf rather than the sess socket,
+and explicit viewer opens wait for it as well within their start deadline, and
+are dropped if control moved before they are sent. Running
+cells and console input use the address R has applied when they open a viewer.
+A viewer open during handoff may fall back while R is still applying the update.
+The route is held in memory and synchronized on sess reconnect.
+
 The backend attaches to arf before submitting code. Before running a submission,
 sess publishes an arf event carrying its ID, so the event's arf execution ID
 identifies that submission; a managed `user_input` acknowledgement reports the
@@ -187,7 +205,7 @@ Use the types in [backend.ts](backend.ts) as the source of truth. The essential 
 
 Graphics flushes already-buffered updates before reporting execution completion and preserves attribution for later updates. Restart invalidates live table/device handles from the previous R generation; retained static output remains usable. Reconnection replays history without evaluation. The execution ledger is not a transaction system or a checkpoint of R memory.
 
-The agent uses the extension host runtime by default: Electron in Node mode on desktop, or VS Code Server's Node remotely. The optional `r.interactive.nodePath` selects standalone Node.js 18+. Runtime and supervisor checks happen before package installation or stopping R for restart. Reconnection uses the existing agent without replacing its executable. The common launcher handles detached, tmux, and systemd supervision independently of the backend.
+The agent uses the extension host runtime by default: Electron in Node mode on desktop, or VS Code Server's Node remotely. The optional `r.interactive.nodePath` selects standalone Node.js 22+. Runtime and supervisor checks happen before package installation or stopping R for restart. Reconnection uses the existing agent without replacing its executable. The common launcher handles detached, tmux, and systemd supervision independently of the backend.
 
 ## Validation and design history
 

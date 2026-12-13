@@ -1,7 +1,7 @@
 Package: sess
 Type: Package
 Title: High-Performance IPC Bridge for R Sessions
-Version: 3.4.9000.9000
+Version: 3.6.0
 Authors@R: c(
     person(given = "Randy",
            family = "Lai",
@@ -36,9 +36,8 @@ Suggests:
     htmlwidgets,
     systemfonts,
     httpgd,
-    jdv (>= 0.1.0),
+    jdv (>= 0.1.1),
     jgd,
-    nanoarrow,
     R6,
     rstudioapi,
     S7,
