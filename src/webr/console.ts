@@ -14,7 +14,7 @@ export type WebRConsoleEvent =
     | { type: 'input'; prompt: string }
     | { type: 'plot'; png: Uint8Array }
     | { type: 'display'; data: Record<string, unknown> }
-    | { type: 'viewer'; method: 'dataview'; params: Record<string, unknown> }
+    | { type: 'viewer'; data: { handleId: string; descriptor: string; title: string } }
     | { type: 'widget'; files: Record<string, Uint8Array> };
 
 interface Cell {
@@ -251,35 +251,27 @@ export class WebRConsole {
                     if (
                         cell &&
                         (data?.kind === 'table' || data?.kind === 'list') &&
-                        typeof data.viewId === 'string'
+                        typeof data.handleId === 'string'
                     ) {
                         this.onEvent({ type: 'display', data });
                     }
                     break;
                 }
                 case 'vscode-r-viewer': {
-                    // A retained Wasm object is opened by handle. Host filesystem paths
-                    // are never accepted from the worker's viewer notification.
-                    const request = message.data as {
-                        method?: unknown;
-                        params?: Record<string, unknown>;
-                    } | null;
-                    const params = request?.params;
+                    const value = message.data as Record<string, unknown> | null;
                     if (
-                        request?.method === 'dataview' &&
-                        params &&
-                        (params.source === 'table' || params.source === 'list') &&
-                        typeof params.view_id === 'string'
+                        cell &&
+                        value &&
+                        typeof value.handleId === 'string' &&
+                        typeof value.descriptor === 'string' &&
+                        typeof value.title === 'string'
                     ) {
                         this.onEvent({
                             type: 'viewer',
-                            method: 'dataview',
-                            params: {
-                                source: params.source,
-                                type: 'json',
-                                title: params.title,
-                                view_id: params.view_id,
-                                navigation: params.navigation,
+                            data: {
+                                handleId: value.handleId,
+                                descriptor: value.descriptor,
+                                title: value.title,
                             },
                         });
                     }

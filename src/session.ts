@@ -21,7 +21,7 @@ import * as vscode from 'vscode';
 import { commands, Uri, ViewColumn, Webview, window, env } from 'vscode';
 
 import { restartRTerminal } from './rTerminal';
-import { config, readContent, readSessSourceRevision, setContext, UriIcon } from './util';
+import { config, readContent, readSessSourceRevision, setContext } from './util';
 import * as rTerminal from './rTerminal';
 import { getProcessAncestors } from './processTree';
 import { TerminalSessionRegistry } from './terminalSessionRegistry';
@@ -59,20 +59,13 @@ import type {
 } from './api';
 
 import { showWebView } from './webViewer';
-import { getListViewerScript, listViewerStyle, ListViewNavigation } from './listViewer';
-import { getDataViewerScript, getDataViewerStyle, getDataViewerToolbarHtml } from './dataViewer';
+import type { ListViewNavigation } from './listViewer';
+import { tableViewerDocument, listViewerDocument } from './viewerDocument';
 import { applyJdvRowCount, disposeJdvHost, getJdvAddress } from './jdvViewer';
-import { getFollowScript } from './viewerFollow';
 import type { JdvTracking } from './jdvAdapter';
-import {
-    getDataViewerColumnPanelHtml,
-    getDataViewerColumnPanelScript,
-    getDataViewerColumnPanelStyle,
-} from './dataViewerColumnPanel';
 import {
     createViewerSessionContext,
     formatSessionLabel,
-    getViewerSessionScript,
     ViewerSessionContext,
     ViewerSessionSource,
 } from './viewerSession';
@@ -139,6 +132,11 @@ export class Session {
     }
     public label?: string;
     public workspaceUnavailable?: string;
+    /**
+     * Whether R loaded a compatible jdv; undefined for an R Interactive
+     * session whose agent predates this capability.
+     */
+    public jdv: boolean | undefined = false;
     public execute?: (code: string) => Promise<void>;
     public rPath?: string;
     public libraryPaths?: string[];
@@ -785,196 +783,12 @@ let sessionSelectionRevision = 0;
 let activeBrowserUri: Uri | undefined;
 const workspaceRefreshes = new WeakMap<Session, WorkspaceRefreshScheduler<WorkspaceData>>();
 
-interface DataViewColumnDef {
-    headerName: string;
-    headerTooltip?: string;
-    field: string;
-    type: string;
-    filter?: string | boolean;
-    sortable?: boolean;
-    cellDataType?: string;
-    suppressHeaderMenuButton?: boolean;
-}
-
-interface DataViewInitResult {
-    columns: DataViewColumnDef[];
-    totalRows: number;
-}
-
-interface DataViewPageResult {
-    rows: Record<string, unknown>[];
-    totalRows: number;
-    totalUnfiltered: number;
-    lastRow: number;
-}
-
-interface DataViewRequestMessage {
-    message: 'dataview/request';
-    action: 'init' | 'page';
-    requestId: number;
-    documentGeneration: number;
-    startRow?: number;
-    endRow?: number;
-    sortModel?: unknown[];
-    filterModel?: Record<string, unknown>;
-}
-
-const dynamicDataViewPanels = new Map<string, vscode.WebviewPanel>();
-const dynamicDataViewStateGenerations = new WeakMap<vscode.WebviewPanel, number>();
 const documentGenerations = new WeakMap<Webview, number>();
 let documentGenerationRevision = 0;
 
 /** The generation of the HTML document currently loaded in a viewer webview. */
 export function getDocumentGeneration(webview: Webview): number | undefined {
     return documentGenerations.get(webview);
-}
-
-function escapeHtml(text: string): string {
-    const map: Record<string, string> = {
-        '&': '&amp;',
-        '<': '&lt;',
-        '>': '&gt;',
-        '"': '&quot;',
-        "'": '&#39;',
-    };
-    return text.replace(/[&<>"']/g, (c) => map[c]);
-}
-
-function registerDataViewPanel(
-    panel: vscode.WebviewPanel,
-    key: string,
-    viewId: string,
-    sessionId: string | null,
-    stateGeneration?: number,
-): void {
-    // The panel's webview getter throws once onDidDispose fires.
-    const webview = panel.webview;
-    dynamicDataViewPanels.set(key, panel);
-    if (stateGeneration !== undefined) {
-        dynamicDataViewStateGenerations.set(panel, stateGeneration);
-    }
-    panel.onDidDispose(() => {
-        documentGenerations.delete(webview);
-        const currentStateGeneration = dynamicDataViewStateGenerations.get(panel);
-        dynamicDataViewStateGenerations.delete(panel);
-        if (dynamicDataViewPanels.get(key) !== panel) {
-            return;
-        }
-        dynamicDataViewPanels.delete(key);
-        // Interactive transcripts retain this handle after the expanded viewer closes.
-        if (currentStateGeneration === undefined && sessions.get(sessionId ?? '')?.requester) {
-            return;
-        }
-        void sessionRequest(
-            {
-                method: 'dataview_dispose',
-                params: { view_id: viewId, state_generation: currentStateGeneration },
-            },
-            sessionId,
-        );
-    });
-}
-
-function attachDynamicDataViewBridge(
-    panel: vscode.WebviewPanel,
-    viewId: string,
-    sessionId: string | null,
-): void {
-    const webview = panel.webview;
-    const postResponse = (
-        documentGeneration: number,
-        requestId: number,
-        ok: boolean,
-        result?: unknown,
-        error?: string,
-    ) => {
-        if (documentGeneration !== documentGenerations.get(webview)) {
-            return;
-        }
-        void webview.postMessage({
-            message: 'dataview/response',
-            documentGeneration,
-            requestId,
-            ok,
-            result,
-            error,
-        });
-    };
-
-    webview.onDidReceiveMessage(async (raw: unknown) => {
-        const msg = raw as Partial<DataViewRequestMessage>;
-        if (
-            msg.message !== 'dataview/request' ||
-            typeof msg.requestId !== 'number' ||
-            typeof msg.documentGeneration !== 'number' ||
-            msg.documentGeneration !== documentGenerations.get(webview)
-        ) {
-            return;
-        }
-
-        try {
-            if (msg.action === 'init') {
-                const result = (await sessionRequest(
-                    {
-                        method: 'dataview_init',
-                        params: { view_id: viewId },
-                    },
-                    sessionId,
-                )) as DataViewInitResult | undefined;
-                if (
-                    !result ||
-                    !Array.isArray(result.columns) ||
-                    typeof result.totalRows !== 'number'
-                ) {
-                    throw new Error('Invalid dataview_init response');
-                }
-                postResponse(msg.documentGeneration, msg.requestId, true, result);
-                return;
-            }
-
-            if (msg.action === 'page') {
-                const result = (await sessionRequest(
-                    {
-                        method: 'dataview_page',
-                        params: {
-                            view_id: viewId,
-                            startRow: Number(msg.startRow ?? 0),
-                            endRow: Number(msg.endRow ?? 0),
-                            sortModel: Array.isArray(msg.sortModel) ? msg.sortModel : [],
-                            filterModel: msg.filterModel ?? {},
-                        },
-                    },
-                    sessionId,
-                )) as DataViewPageResult | undefined;
-                if (
-                    !result ||
-                    !Array.isArray(result.rows) ||
-                    typeof result.totalRows !== 'number' ||
-                    typeof result.totalUnfiltered !== 'number'
-                ) {
-                    throw new Error('Invalid dataview_page response');
-                }
-                postResponse(msg.documentGeneration, msg.requestId, true, result);
-                return;
-            }
-
-            postResponse(
-                msg.documentGeneration,
-                msg.requestId,
-                false,
-                undefined,
-                `Unsupported dataview action: ${String(msg.action)}`,
-            );
-        } catch (e) {
-            postResponse(
-                msg.documentGeneration,
-                msg.requestId,
-                false,
-                undefined,
-                e instanceof Error ? e.message : String(e),
-            );
-        }
-    });
 }
 
 export function deploySessionWatcher(extensionPath: string): void {
@@ -1747,6 +1561,7 @@ function buildAttachSessionScript(
     const backend = resolveBackend();
     const jgdSocket = getSessionJgdSocket();
     const jgdCanPrompt = toolConsentDirectory.length > 0 && canPromptForJgdInstall(backend);
+    const jdvCanPrompt = toolConsentDirectory.length > 0 && canPromptForJdvInstall();
     const rstudioapiCanPrompt = toolConsentDirectory.length > 0 && canPromptForRStudioApiInstall();
     return [
         'local({',
@@ -1776,7 +1591,7 @@ function buildAttachSessionScript(
               ]),
         '  source(startup_helper, local = TRUE)',
         '  source(attach_helper, local = TRUE)',
-        `  vscode_r_attach_sess(endpoint, sess_src, managed_root, consent_dir, source_helper, installer_helper, ${asRStringLiteral(backend)}, tool_root = tool_root, tool_consent_directory = tool_consent_dir, tool_library_helper = tool_library_helper, tool_consent_helper = tool_consent_helper, tool_prepare_helper = tool_prepare_helper, jgd_can_prompt = jgd_can_prompt, jgd_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.jgd)}, rstudioapi_can_prompt = rstudioapi_can_prompt, rstudioapi_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.rstudioapi)}, use_rstudioapi = ${config().get<boolean>('session.emulateRStudioAPI') ? 'TRUE' : 'FALSE'}, track_variables = ${trackVariablesSetting() ? 'TRUE' : 'FALSE'}${attachment ? `, attachment_id = ${asRStringLiteral(attachment.attachmentId)}, auto_activate = ${attachment.autoActivate ? 'TRUE' : 'FALSE'}` : ''})`,
+        `  vscode_r_attach_sess(endpoint, sess_src, managed_root, consent_dir, source_helper, installer_helper, ${asRStringLiteral(backend)}, tool_root = tool_root, tool_consent_directory = tool_consent_dir, tool_library_helper = tool_library_helper, tool_consent_helper = tool_consent_helper, tool_prepare_helper = tool_prepare_helper, jgd_can_prompt = jgd_can_prompt, jgd_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.jgd)}, jdv_can_prompt = ${jdvCanPrompt ? 'TRUE' : 'FALSE'}, jdv_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.jdv)}, rstudioapi_can_prompt = rstudioapi_can_prompt, rstudioapi_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.rstudioapi)}, use_rstudioapi = ${config().get<boolean>('session.emulateRStudioAPI') ? 'TRUE' : 'FALSE'}, track_variables = ${trackVariablesSetting() ? 'TRUE' : 'FALSE'}${attachment ? `, attachment_id = ${asRStringLiteral(attachment.attachmentId)}, auto_activate = ${attachment.autoActivate ? 'TRUE' : 'FALSE'}` : ''})`,
         '    })',
         '    invisible(isTRUE(attached))',
         '  }, error = function(error) {',
@@ -1956,6 +1771,11 @@ export async function getToolConsentDirectory(): Promise<string> {
 export function canPromptForJgdInstall(backend: string): boolean {
     const policy = backend === 'jgd' ? 'always' : backend === 'auto' ? 'once' : undefined;
     return policy !== undefined && attachToolConsentService?.canPrompt(['jgd'], policy) === true;
+}
+
+/** Whether the running consent service may offer to install jdv. */
+export function canPromptForJdvInstall(): boolean {
+    return attachToolConsentService?.canPrompt(['jdv'], 'once') === true;
 }
 
 /** Whether the running consent service may offer to install rstudioapi. */
@@ -2671,198 +2491,6 @@ export function openExternalBrowser(): void {
     }
 }
 
-export async function showDataView(
-    source: string,
-    type: string,
-    title: string,
-    file: string,
-    viewer: string,
-    viewId?: string,
-    navigation?: ListViewNavigation,
-    sessionId: string | null = activeSession?.sessionId ?? null,
-    stateGeneration?: number,
-): Promise<void> {
-    resDir ??= path.join(extensionContext.extensionPath, 'dist', 'resources');
-    console.info(
-        `[showDataView] source: ${source}, type: ${type}, title: ${title}, file: ${file}, viewer: ${viewer}, viewId: ${String(viewId ?? '')}`,
-    );
-    const panelKey = JSON.stringify([sessionId, viewId]);
-
-    if (source === 'table') {
-        if (viewId) {
-            const existing = dynamicDataViewPanels.get(panelKey);
-            if (existing) {
-                if (stateGeneration !== undefined) {
-                    dynamicDataViewStateGenerations.set(existing, stateGeneration);
-                }
-                existing.title = title;
-                existing.reveal(existing.viewColumn, true);
-                existing.webview.html = await getTableHtml(
-                    existing.webview,
-                    undefined,
-                    title,
-                    sessionId,
-                );
-                return;
-            }
-        }
-
-        const panel = window.createWebviewPanel(
-            'dataview',
-            title,
-            {
-                preserveFocus: true,
-                viewColumn: ViewColumn[viewer as keyof typeof ViewColumn],
-            },
-            {
-                enableScripts: true,
-                enableFindWidget: true,
-                retainContextWhenHidden: true,
-                localResourceRoots: [Uri.file(resDir)],
-            },
-        );
-        panel.iconPath = new UriIcon('open-preview');
-        attachViewerSessionBridge(panel, sessionId);
-        if (viewId) {
-            registerDataViewPanel(panel, panelKey, viewId, sessionId, stateGeneration);
-            attachDynamicDataViewBridge(panel, viewId, sessionId);
-        }
-        const content = await getTableHtml(panel.webview, file || undefined, title, sessionId);
-        panel.webview.html = content;
-    } else if (source === 'list') {
-        if (viewId) {
-            const existing = dynamicDataViewPanels.get(panelKey);
-            if (existing) {
-                if (stateGeneration !== undefined) {
-                    dynamicDataViewStateGenerations.set(existing, stateGeneration);
-                }
-                existing.title = title;
-                existing.reveal(existing.viewColumn, true);
-                existing.webview.html = getListHtml(existing.webview, title, navigation, sessionId);
-                return;
-            }
-        }
-
-        const panel = window.createWebviewPanel(
-            'dataview',
-            title,
-            {
-                preserveFocus: true,
-                viewColumn: ViewColumn[viewer as keyof typeof ViewColumn],
-            },
-            {
-                enableScripts: true,
-                enableFindWidget: true,
-                retainContextWhenHidden: true,
-                localResourceRoots: [Uri.file(resDir)],
-            },
-        );
-        panel.iconPath = new UriIcon('preview');
-        attachViewerSessionBridge(panel, sessionId);
-        if (viewId) {
-            registerDataViewPanel(panel, panelKey, viewId, sessionId, stateGeneration);
-            const webview = panel.webview;
-            webview.onDidReceiveMessage(
-                async (message: {
-                    message?: string;
-                    index?: number;
-                    start?: number;
-                    requestId?: number;
-                    path?: number[];
-                    documentGeneration?: number;
-                }) => {
-                    if (message.documentGeneration !== documentGenerations.get(webview)) {
-                        return;
-                    }
-                    if (
-                        !Array.isArray(message.path) ||
-                        !message.path.every((index) => Number.isSafeInteger(index) && index > 0)
-                    ) {
-                        return;
-                    }
-                    if (
-                        message.message === 'listview/navigate' ||
-                        (message.message === 'listview/view' && Number.isSafeInteger(message.index))
-                    ) {
-                        const result = (await sessionRequest(
-                            {
-                                method:
-                                    message.message === 'listview/navigate'
-                                        ? 'listview_navigate'
-                                        : 'listview_view',
-                                params: {
-                                    view_id: viewId,
-                                    index: message.index,
-                                    path: message.path,
-                                },
-                            },
-                            sessionId,
-                        )) as ListViewNavigation | boolean | undefined;
-                        if (message.documentGeneration !== documentGenerations.get(webview)) {
-                            return;
-                        }
-                        const navigation =
-                            result &&
-                            typeof result === 'object' &&
-                            Array.isArray(result.breadcrumbs)
-                                ? result
-                                : undefined;
-                        if (navigation) {
-                            panel.title = navigation.title;
-                        }
-                        void webview.postMessage({
-                            message: 'listview/navigation',
-                            documentGeneration: message.documentGeneration,
-                            requestId: message.requestId,
-                            navigation,
-                            error: result
-                                ? undefined
-                                : 'Unable to open this item. Check the R session and try again.',
-                        });
-                    } else if (
-                        message.message === 'listview/page' &&
-                        typeof message.start === 'number' &&
-                        Number.isInteger(message.start) &&
-                        typeof message.requestId === 'number'
-                    ) {
-                        const page = (await sessionRequest(
-                            {
-                                method: 'workspace_children',
-                                params: {
-                                    view_id: viewId,
-                                    start: message.start,
-                                    path: message.path,
-                                },
-                            },
-                            sessionId,
-                        )) as { children?: unknown; next_start?: number | null } | undefined;
-                        if (message.documentGeneration !== documentGenerations.get(webview)) {
-                            return;
-                        }
-                        void webview.postMessage({
-                            message: 'listview/page',
-                            documentGeneration: message.documentGeneration,
-                            requestId: message.requestId,
-                            ...page,
-                            error: Array.isArray(page?.children)
-                                ? undefined
-                                : 'Unable to load items. Check the R session and try again.',
-                        });
-                    }
-                },
-            );
-        }
-        panel.webview.html = getListHtml(panel.webview, title, navigation, sessionId);
-    } else {
-        await commands.executeCommand('vscode.open', Uri.file(file), {
-            preserveFocus: true,
-            preview: true,
-            viewColumn: ViewColumn[viewer as keyof typeof ViewColumn],
-        });
-    }
-    console.info('[showDataView] Done');
-}
-
 function getViewerSessionHtml(sessionId: string | null): string {
     return getViewerSessionContext(sessionId)?.getHtml() ?? '';
 }
@@ -2918,816 +2546,32 @@ export function resolveJgdSessionSource(deviceLabel: string): ViewerSessionSourc
     return owners.length === 1 ? getViewerSessionContext(owners[0].sessionId)?.source : undefined;
 }
 
-export async function getTableHtml(
+export function getTableHtml(
     webview: Webview,
-    file: string | undefined,
     title: string,
     sessionId: string | null = null,
     refreshable = false,
     tracking?: JdvTracking,
-): Promise<string> {
+    resources = resDir,
+): string {
     const sessionHtml = getViewerSessionHtml(sessionId);
-    const codicons = webview.asWebviewUri(Uri.file(path.join(resDir, 'codicon.css'))).toString();
-    const pageSize = config().get<number>('session.data.pageSize', 500);
-    if (!file) {
-        const documentGeneration = ++documentGenerationRevision;
-        documentGenerations.set(webview, documentGeneration);
-        return `
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${escapeHtml(title)}</title>
-    <link rel="stylesheet" href="${codicons}">
-    <style media="only screen">
-    html, body {
-        height: 100%;
-        width: 100%;
-        margin: 0;
-        box-sizing: border-box;
-        -webkit-overflow-scrolling: touch;
-    }
-
-    html {
-        position: absolute;
-        top: 0;
-        left: 0;
-        padding: 0;
-        overflow: auto;
-    }
-
-    body {
-        padding: 0;
-        overflow: auto;
-    }
-
-    [class*="vscode"] div.ag-root-wrapper {
-        background-color: var(--vscode-editor-background);
-    }
-
-    [class*="vscode"] div.ag-header {
-        background-color: var(--vscode-sideBar-background);
-    }
-
-    [class*="vscode"] div.ag-header-cell[aria-sort="ascending"], div.ag-header-cell[aria-sort="descending"] {
-        color: var(--vscode-textLink-activeForeground);
-    }
-
-    [class*="vscode"] div.ag-row {
-        color: var(--vscode-editor-foreground);
-    }
-
-    [class*="vscode"] .ag-row-hover {
-        background-color: var(--vscode-list-hoverBackground) !important;
-        color: var(--vscode-list-hoverForeground);
-    }
-
-    [class*="vscode"] .ag-row-selected {
-        background-color: var(--vscode-editor-selectionBackground) !important;
-        color: var(--vscode-editor-selectionForeground) !important;
-    }
-
-    [class*="vscode"] div.ag-row-even {
-        border: 0px;
-        background-color: var(--vscode-editor-background);
-    }
-
-    [class*="vscode"] div.ag-row-odd {
-        border: 0px;
-        background-color: var(--vscode-sideBar-background);
-    }
-
-    [class*="vscode"] div.ag-ltr div.ag-has-focus div.ag-cell-focus:not(div.ag-cell-range-selected) {
-        border-color: var(--vscode-editorCursor-foreground);
-    }
-
-    [class*="vscode"] div.ag-menu {
-        background-color: var(--vscode-notifications-background);
-        color: var(--vscode-notifications-foreground);
-        border-color: var(--vscode-notifications-border);
-    }
-
-    [class*="vscode"] div.ag-filter-apply-panel-button {
-        background-color: var(--vscode-button-background);
-        color: var(--vscode-button-foreground);
-        border: 0;
-        padding: 5px 10px;
-        font-size: 12px;
-    }
-
-    [class*="vscode"] div.ag-picker-field-wrapper {
-        background-color: var(--vscode-editor-background);
-        color: var(--vscode-editor-foreground);
-        border-color: var(--vscode-notificationCenter-border);
-    }
-
-    [class*="vscode"] input[class^=ag-] {
-        border-color: var(--vscode-notificationCenter-border) !important;
-    }
-
-    #gridContainer {
-        position: relative;
-    }
-
-    #fetchStatus {
-        position: absolute;
-        top: var(--fetch-status-top, 52px);
-        right: 8px;
-        z-index: 20;
-        display: none;
-        align-items: center;
-        gap: 8px;
-        padding: 6px 10px;
-        border-radius: 4px;
-        border: 1px solid var(--vscode-panel-border);
-        background-color: var(--vscode-editorWidget-background);
-        color: var(--vscode-editorWidget-foreground);
-        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
-        font-size: 12px;
-        max-width: min(68vw, 560px);
-    }
-
-    #fetchStatus.visible {
-        display: flex;
-    }
-
-    #fetchStatus[data-state="warning"] {
-        border-color: var(--vscode-inputValidation-warningBorder);
-    }
-
-    #fetchStatus[data-state="error"] {
-        border-color: var(--vscode-inputValidation-errorBorder);
-    }
-
-    #fetchStatusText {
-        word-break: break-word;
-    }
-
-    #fetchRetryBtn {
-        display: none;
-        border: 0;
-        padding: 3px 8px;
-        background-color: var(--vscode-button-background);
-        color: var(--vscode-button-foreground);
-        cursor: pointer;
-        white-space: nowrap;
-    }
-
-    #fetchStatus.show-retry #fetchRetryBtn {
-        display: inline-block;
-    }
-
-    #scrollPosition {
-        position: absolute;
-        top: 52px;
-        right: 24px;
-        z-index: 21;
-        display: none;
-        padding: 4px 8px;
-        border: 1px solid var(--vscode-panel-border);
-        border-radius: 4px;
-        background-color: var(--vscode-editorWidget-background);
-        color: var(--vscode-editorWidget-foreground);
-        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
-        font-size: 12px;
-        pointer-events: none;
-        white-space: nowrap;
-    }
-
-    #scrollPosition.visible {
-        display: block;
-    }
-
-    .dataview-na {
-        color: var(--vscode-descriptionForeground);
-        font-style: italic;
-        opacity: 0.75;
-    }
-    ${getDataViewerColumnPanelStyle()}
-    ${getDataViewerStyle()}
-    </style>
-    <script src="${String(webview.asWebviewUri(Uri.file(path.join(resDir, 'ag-grid-community.min.noStyle.js'))))}"></script>
-    <script>
-    const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : { postMessage: () => {} };
-    const documentGeneration = ${documentGeneration};
-    let requestIdSeq = 1;
-    const pending = new Map();
-    let gridApi;
-    ${getDataViewerColumnPanelScript()}
-    ${getDataViewerScript()}
-    let activeFetches = 0;
-    let longFetchTimer;
-    let filteredRows = 0;
-    let totalRows = 0;
-    let isFiltered = false;
-    let sequentialKnownTotal;
-    let sequentialProgress;
-    let verticalScrollbar;
-    let scrollbarPositionAttached = false;
-    let scrollbarPressed = false;
-    const LONG_FETCH_DELAY_MS = 2000;
-    const rowNumberFormatter = new Intl.NumberFormat();
-    function renderSequentialRowCount() {
-        if (sequentialProgress) {
-            const { loadedRows, totalRows, notice } = sequentialProgress;
-            const complete = Number.isFinite(totalRows);
-            const rowCount = document.querySelector('#viewerRowCount');
-            rowCount.textContent = formatSequentialRowCount(
-                complete ? totalRows : loadedRows, sequentialKnownTotal, complete
-            );
-            rowCount.title = notice || '';
-        }
-    }
-    function clearLongFetchTimer() {
-        if (longFetchTimer) {
-            clearTimeout(longFetchTimer);
-            longFetchTimer = undefined;
-        }
-    }
-
-    function setFetchStatus(state, message, showRetry) {
-        const statusEl = document.querySelector('#fetchStatus');
-        const textEl = document.querySelector('#fetchStatusText');
-        if (!statusEl || !textEl) {
-            return;
-        }
-
-        if (state === 'hidden') {
-            statusEl.classList.remove('visible', 'show-retry');
-            statusEl.dataset.state = '';
-            textEl.textContent = '';
-            return;
-        }
-
-        statusEl.dataset.state = state;
-        textEl.textContent = message;
-        statusEl.classList.add('visible');
-        statusEl.classList.toggle('show-retry', Boolean(showRetry));
-    }
-
-    function updateFetchStatusPosition() {
-        const containerEl = document.querySelector('#gridContainer');
-        if (!containerEl) {
-            return;
-        }
-
-        const headerEl = document.querySelector('#myGrid .ag-header');
-        const topOffset = headerEl
-            ? Math.max(8, Math.round(headerEl.getBoundingClientRect().bottom -
-                containerEl.getBoundingClientRect().top) + 8)
-            : 8;
-        containerEl.style.setProperty('--fetch-status-top', String(topOffset) + 'px');
-    }
-
-    function beginFetch(message) {
-        activeFetches += 1;
-        if (activeFetches === 1) {
-            setFetchStatus('loading', message || 'Fetching data...', false);
-            clearLongFetchTimer();
-            longFetchTimer = setTimeout(() => {
-                if (activeFetches > 0) {
-                    setFetchStatus('warning', 'Still waiting for R session response. It may be busy running code.', false);
-                }
-            }, LONG_FETCH_DELAY_MS);
-        }
-    }
-
-    function finishFetch(ok, errorMessage) {
-        activeFetches = Math.max(0, activeFetches - 1);
-        if (activeFetches !== 0) {
-            return;
-        }
-
-        clearLongFetchTimer();
-        if (ok) {
-            setFetchStatus('hidden', '', false);
-        } else {
-            setFetchStatus('error', errorMessage || 'Failed to fetch data from R session.', true);
-        }
-    }
-
-    function retryCurrentPage() {
-        if (!gridApi) {
-            return;
-        }
-        setFetchStatus('loading', 'Retrying data fetch...', false);
-        if (typeof gridApi.refreshInfiniteCache === 'function') {
-            gridApi.refreshInfiniteCache();
-        } else if (typeof gridApi.purgeInfiniteCache === 'function') {
-            gridApi.purgeInfiniteCache();
-        }
-    }
-
-    function updateScrollPosition() {
-        if (!scrollbarPressed || !verticalScrollbar || !gridApi) {
-            return;
-        }
-
-        const positionEl = document.querySelector('#scrollPosition');
-        const containerEl = document.querySelector('#gridContainer');
-        if (!positionEl || !containerEl || filteredRows < 1) {
-            return;
-        }
-
-        const maximumScroll =
-            verticalScrollbar.scrollHeight - verticalScrollbar.clientHeight;
-        const scrollRatio = maximumScroll > 0
-            ? Math.max(0, Math.min(1, verticalScrollbar.scrollTop / maximumScroll))
-            : 0;
-
-        let pageStart = 0;
-        let rowsInView = filteredRows;
-        if (${pageSize > 0 ? 'true' : 'false'} &&
-            typeof gridApi.paginationGetCurrentPage === 'function' &&
-            typeof gridApi.paginationGetPageSize === 'function') {
-            pageStart =
-                gridApi.paginationGetCurrentPage() * gridApi.paginationGetPageSize();
-            pageStart = Math.min(pageStart, Math.max(0, filteredRows - 1));
-            rowsInView = Math.min(
-                gridApi.paginationGetPageSize(),
-                filteredRows - pageStart
-            );
-        }
-        const currentRow = Math.min(
-            filteredRows,
-            pageStart + Math.round(scrollRatio * Math.max(0, rowsInView - 1)) + 1
-        );
-        positionEl.textContent =
-            rowNumberFormatter.format(currentRow) +
-            ' of ' + rowNumberFormatter.format(filteredRows);
-
-        const scrollbarRect = verticalScrollbar.getBoundingClientRect();
-        const containerRect = containerEl.getBoundingClientRect();
-        const labelHeight = positionEl.offsetHeight;
-        const desiredTop = scrollbarRect.top - containerRect.top +
-            scrollRatio * Math.max(0, scrollbarRect.height - labelHeight);
-        const maximumTop = containerRect.height - labelHeight - 8;
-        positionEl.style.top =
-            String(Math.max(8, Math.min(desiredTop, maximumTop))) + 'px';
-    }
-
-    function attachScrollbarPositionIndicator() {
-        if (scrollbarPositionAttached) {
-            return;
-        }
-
-        verticalScrollbar = document.querySelector(
-            '#myGrid .ag-body-vertical-scroll-viewport'
-        );
-        if (!verticalScrollbar) {
-            return;
-        }
-
-        scrollbarPositionAttached = true;
-        verticalScrollbar.addEventListener('pointerdown', () => {
-            scrollbarPressed = true;
-            document.querySelector('#scrollPosition')?.classList.add('visible');
-            updateScrollPosition();
-        });
-        verticalScrollbar.addEventListener('scroll', updateScrollPosition, {
-            passive: true
-        });
-
-        const hidePosition = () => {
-            scrollbarPressed = false;
-            document.querySelector('#scrollPosition')?.classList.remove('visible');
-        };
-        window.addEventListener('pointerup', hidePosition);
-        window.addEventListener('pointercancel', hidePosition);
-    }
-
-    function request(action, payload) {
-        const requestId = requestIdSeq++;
-        return new Promise((resolve, reject) => {
-            pending.set(requestId, { resolve, reject });
-            try {
-                console.log('[dataview] Sending request:', action, 'with payload:', payload);
-                vscode.postMessage({
-                    message: 'dataview/request',
-                    documentGeneration,
-                    action,
-                    requestId,
-                    ...payload,
-                });
-            } catch (e) {
-                console.error('[dataview] Failed to send request:', e);
-                pending.delete(requestId);
-                reject(e);
-            }
-        });
-    }
-
-    window.addEventListener('message', (event) => {
-        const data = event.data;
-        if (data?.message === 'dataview/rowCount' && data.documentGeneration === documentGeneration) {
-            sequentialKnownTotal = data.knownTotal;
-            renderSequentialRowCount();
-            return;
-        }
-        if (!data || data.message !== 'dataview/response' ||
-            data.documentGeneration !== documentGeneration) {
-            return;
-        }
-        const entry = pending.get(data.requestId);
-        if (!entry) {
-            return;
-        }
-        pending.delete(data.requestId);
-        if (data.ok) {
-            entry.resolve(data.result);
-        } else {
-            entry.reject(new Error(data.error || 'Unknown dataview error'));
-        }
-    });
-
-    function updateTheme() {
-        if (gridApi) {
-            gridApi.setGridOption('theme', getAgTheme());
-        }
-        updateFetchStatusPosition();
-    }
-
-    async function initialize() {
-        beginFetch('Loading data viewer metadata...');
-        let init;
-        try {
-            init = await request('init', {});
-            finishFetch(true);
-        } catch (e) {
-            const initError = e instanceof Error ? e.message : String(e);
-            finishFetch(false, 'Failed to initialize data viewer: ' + initError);
-            throw e;
-        }
-
-        const columns = Array.isArray(init.columns) ? init.columns : [];
-        filteredRows = init.totalRows;
-        totalRows = init.totalRows;
-        if (init.live) {
-            const info = document.createElement('span');
-            info.textContent = 'Full data';
-            info.title = 'This view retains the full object without a copy. Reference edits may appear here. Reopen from the cell to refresh after edits. Sorting and filtering scan the full data.';
-            document.querySelector('#viewerInfo').prepend(info);
-        }
-        if (init.sequential) {
-            viewerMissingText = 'null';
-            sequentialProgress = { loadedRows: 0, totalRows: null };
-            sequentialKnownTotal ??= init.knownTotal;
-            const info = document.createElement('span');
-            info.textContent = 'Arrow stream';
-            info.title = 'Rows are read from the Arrow stream as you scroll. Sorting and filtering are not available.';
-            document.querySelector('#viewerInfo').prepend(info);
-        }
-        const bigintFields = prepareViewerColumns(columns);
-        updateViewerRowCount(filteredRows, totalRows);
-        let sequentialTooltips = init.headerTooltips;
-        if (init.sequential) {
-            renderSequentialRowCount();
-            // Types are named from the descriptor until a decoded page gives the full type.
-            for (const column of columns) {
-                const descriptorTooltip = column.headerTooltip;
-                if (typeof descriptorTooltip === 'string') {
-                    column.headerTooltip = () => sequentialTooltips?.[column.field] ?? descriptorTooltip;
-                }
-            }
-        }
-        const rowIndexColumn = columns.find(column => column.field === '0');
-        if (rowIndexColumn) {
-            rowIndexColumn.headerValueGetter = () => isFiltered
-                ? '(' + rowNumberFormatter.format(filteredRows) +
-                    '/' + rowNumberFormatter.format(totalRows) + ')' : '';
-        }
-
-        const blockSize = ${pageSize > 0 ? pageSize : 500};
-
-        const datasource = {
-            getRows: async function(params) {
-                beginFetch('Fetching rows from R session...');
-                try {
-                    const result = await request('page', {
-                        startRow: params.startRow,
-                        endRow: params.endRow,
-                        sortModel: params.sortModel,
-                        filterModel: params.filterModel,
-                        // Fetch only displayed columns; wide tables otherwise cost R a lot per block.
-                        columns: params.api.getAllDisplayedColumns()
-                            .map(column => column.getColDef().field)
-                            .filter(field => field !== '0'),
-                    });
-                    const nextFilteredRows = Number.isFinite(result.totalRows) ? result.totalRows : result.loadedRows;
-                    const nextTotalRows = Number.isFinite(result.totalUnfiltered) ? result.totalUnfiltered : result.loadedRows;
-                    const nextIsFiltered = Object.keys(params.filterModel || {}).length > 0;
-                    const headerNeedsRefresh = filteredRows !== nextFilteredRows ||
-                        totalRows !== nextTotalRows || isFiltered !== nextIsFiltered;
-                    filteredRows = nextFilteredRows;
-                    totalRows = nextTotalRows;
-                    isFiltered = nextIsFiltered;
-                    updateViewerRowCount(filteredRows, totalRows);
-                    if (init.sequential) {
-                        sequentialKnownTotal ??= result.knownTotal;
-                        sequentialTooltips ??= result.headerTooltips;
-                        sequentialProgress = result;
-                        renderSequentialRowCount();
-                    }
-                    if (headerNeedsRefresh) {
-                        gridApi?.refreshHeader();
-                    }
-                    updateScrollPosition();
-                    const resolvedLastRow = Number.isFinite(result.totalRows) ? result.totalRows : result.lastRow;
-                    const rows = prepareViewerRows(result.rows || [], bigintFields);
-                    params.successCallback(rows, resolvedLastRow);
-                    finishFetch(true);
-                } catch (e) {
-                    console.error('[dataview] Failed to load page', e);
-                    params.failCallback();
-                    const pageError = e instanceof Error ? e.message : String(e);
-                    finishFetch(false, 'Failed to fetch page: ' + pageError);
-                }
-            }
-        };
-
-        const gridOptions = {
-            ...getViewerGridOptions(${pageSize}),
-            columnDefs: columns,
-            rowModelType: 'infinite',
-            datasource: datasource,
-            cacheBlockSize: blockSize,
-            onPaginationChanged: updateScrollPosition,
-            onGridSizeChanged: updateFetchStatusPosition,
-            onDisplayedColumnsChanged: updateFetchStatusPosition,
-            onColumnVisible: function(event) {
-                // Cached rows lack columns that were hidden when they were fetched.
-                if (!init.sequential && (event.columns || []).some(column => column.isVisible())) {
-                    event.api.purgeInfiniteCache();
-                }
-            },
-            onFirstDataRendered: function() {
-                updateFetchStatusPosition();
-                attachScrollbarPositionIndicator();
-            }
-        };
-
-        const gridDiv = document.querySelector('#myGrid');
-        try {
-            console.log('[dataview] Creating grid with options:', gridOptions);
-            gridApi = window.agGrid.createGrid(gridDiv, gridOptions);
-            initializeViewerToolbar();
-            if (init.sequential) {
-                // Arrow streams are read forward only; jdv offers no sorting or filtering.
-                document.querySelector('#viewerFilters').disabled = true;
-            }
-            console.log('[dataview] Grid created successfully');
-            updateFetchStatusPosition();
-        } catch (e) {
-            console.error('[dataview] Grid creation failed:', e);
-            console.error('[dataview] Error stack:', e instanceof Error ? e.stack : 'N/A');
-            gridDiv.textContent = 'Error: ' + (e instanceof Error ? e.message : String(e));
-        }
-    }
-
-    document.addEventListener('DOMContentLoaded', () => {
-        const retryBtn = document.querySelector('#fetchRetryBtn');
-        if (retryBtn) {
-            retryBtn.addEventListener('click', retryCurrentPage);
-        }
-
-        window.addEventListener('message', (event) => {
-            const data = event.data;
-            if (data && data.message === 'viewer/openFailed' &&
-                data.documentGeneration === documentGeneration) {
-                setFetchStatus('error', data.error || 'Unable to open this cell.', false);
-            }
-        });
-
-        const refreshBtn = document.querySelector('#viewerRefresh');
-        if (refreshBtn) {
-            refreshBtn.addEventListener('click', () => {
-                refreshBtn.disabled = true;
-                setFetchStatus('loading', 'Refreshing...', false);
-                vscode.postMessage({ message: 'dataview/refresh', documentGeneration });
-            });
-            // A successful refresh replaces this document, so only failures arrive.
-            window.addEventListener('message', (event) => {
-                const data = event.data;
-                if (data && data.message === 'viewer/refreshFailed' &&
-                    data.documentGeneration === documentGeneration) {
-                    refreshBtn.disabled = false;
-                    setFetchStatus('error', data.error || 'Unable to refresh.', false);
-                }
-            });
-        }
-
-        ${
-            tracking
-                ? getFollowScript(
-                      tracking,
-                      'viewerFollow',
-                      '',
-                      "setFetchStatus('error', message.error || 'Unable to change following.', false);",
-                  )
-                : ''
-        }
-
-        updateTheme();
-        initialize().catch((e) => {
-            console.error('[dataview] Initialization failed', e);
-            const initError = e instanceof Error ? e.message : String(e);
-            setFetchStatus('error', 'Initialization failed: ' + initError, true);
-        });
-
-        const observer = new MutationObserver(function () {
-            updateTheme();
-        });
-        observer.observe(document.body, {
-            attributes: true,
-            attributeFilter: ['class'],
-            childList: false,
-            characterData: false
-        });
-    });
-    </script>
-</head>
-<body>
-    ${getDataViewerToolbarHtml(sessionHtml, refreshable, tracking !== undefined)}
-    <div id="gridContainer">
-        <div id="myGrid" style="height: 100%;"></div>
-        ${getDataViewerColumnPanelHtml()}
-        <div id="scrollPosition" role="status" aria-live="polite"></div>
-        <div id="fetchStatus" data-state="" role="status" aria-live="polite">
-            <span id="fetchStatusText"></span>
-            <button id="fetchRetryBtn" type="button">Retry</button>
-        </div>
-    </div>
-    <script>${getViewerSessionScript()}</script>
-</body>
-</html>
-`;
-    }
-
-    const content = await readContent(file, 'utf8');
-    return `
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${escapeHtml(title)}</title>
-    <link rel="stylesheet" href="${codicons}">
-    <style media="only screen">
-    html, body {
-        height: 100%;
-        width: 100%;
-        margin: 0;
-        box-sizing: border-box;
-        -webkit-overflow-scrolling: touch;
-    }
-
-    html {
-        position: absolute;
-        top: 0;
-        left: 0;
-        padding: 0;
-        overflow: auto;
-    }
-
-    body {
-        padding: 0;
-        overflow: auto;
-    }
-
-    /* Styling for wrapper and header */
-
-    [class*="vscode"] div.ag-root-wrapper {
-        background-color: var(--vscode-editor-background);
-    }
-
-    [class*="vscode"] div.ag-header {
-        background-color: var(--vscode-sideBar-background);
-    }
-
-    [class*="vscode"] div.ag-header-cell[aria-sort="ascending"], div.ag-header-cell[aria-sort="descending"] {
-        color: var(--vscode-textLink-activeForeground);
-    }
-
-    /* Styling for rows and cells */
-
-    [class*="vscode"] div.ag-row {
-        color: var(--vscode-editor-foreground);
-    }
-
-    [class*="vscode"] .ag-row-hover {
-        background-color: var(--vscode-list-hoverBackground) !important;
-        color: var(--vscode-list-hoverForeground);
-    }
-
-    [class*="vscode"] .ag-row-selected {
-        background-color: var(--vscode-editor-selectionBackground) !important;
-        color: var(--vscode-editor-selectionForeground) !important;
-    }
-
-    [class*="vscode"] div.ag-row-even {
-        border: 0px;
-        background-color: var(--vscode-editor-background);
-    }
-
-    [class*="vscode"] div.ag-row-odd {
-        border: 0px;
-        background-color: var(--vscode-sideBar-background);
-    }
-
-    [class*="vscode"] div.ag-ltr div.ag-has-focus div.ag-cell-focus:not(div.ag-cell-range-selected) {
-        border-color: var(--vscode-editorCursor-foreground);
-    }
-
-    /* Styling for the filter pop-up */
-
-    [class*="vscode"] div.ag-menu {
-        background-color: var(--vscode-notifications-background);
-        color: var(--vscode-notifications-foreground);
-        border-color: var(--vscode-notifications-border);
-    }
-
-    [class*="vscode"] div.ag-filter-apply-panel-button {
-        background-color: var(--vscode-button-background);
-        color: var(--vscode-button-foreground);
-        border: 0;
-        padding: 5px 10px;
-        font-size: 12px;
-    }
-
-    [class*="vscode"] div.ag-picker-field-wrapper {
-        background-color: var(--vscode-editor-background);
-        color: var(--vscode-editor-foreground);
-        border-color: var(--vscode-notificationCenter-border);
-    }
-
-    [class*="vscode"] input[class^=ag-] {
-        border-color: var(--vscode-notificationCenter-border) !important;
-    }
-
-    [class*="vscode"] .text-left {
-        text-align: left;
-    }
-
-    [class*="vscode"] .text-right {
-        text-align: right;
-    }
-    ${getDataViewerStyle()}
-    ${getDataViewerColumnPanelStyle()}
-    </style>
-    <script src="${String(webview.asWebviewUri(Uri.file(path.join(resDir, 'ag-grid-community.min.noStyle.js'))))}"></script>
-    <script>
-    const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : {};
-    let gridApi;
-    ${getDataViewerColumnPanelScript()}
-    ${getDataViewerScript()}
-    const data = ${String(content).replace(/</g, '\\u003c')};
-    const bigintFields = prepareViewerColumns(data.columns);
-    function updateTheme() {
-        if (gridApi) {
-            gridApi.setGridOption('theme', getAgTheme());
-        }
-    }
-    document.addEventListener('DOMContentLoaded', () => {
-        const gridOptions = {
-            ...getViewerGridOptions(${pageSize}),
-            columnDefs: data.columns,
-            rowData: prepareViewerRows(data.data, bigintFields),
-            rowSelection: {
-                mode: 'multiRow', checkboxes: false, headerCheckbox: false,
-                enableClickSelection: true
-            },
-            onModelUpdated: event => updateViewerRowCount(event.api.getDisplayedRowCount(), data.data.length)
-        };
-        const gridDiv = document.querySelector('#myGrid');
-        gridApi = window.agGrid.createGrid(gridDiv, gridOptions);
-        initializeViewerToolbar();
-        updateTheme();
-    });
-    function onload() {
-        updateTheme();
-        const observer = new MutationObserver(function (event) {
-            updateTheme();
-        });
-        observer.observe(document.body, {
-            attributes: true,
-            attributeFilter: ['class'],
-            childList: false,
-            characterData: false
-        });
-    }
-    </script>
-</head>
-<body onload='onload()'>
-    ${getDataViewerToolbarHtml(sessionHtml)}
-    <div id="gridContainer">
-        <div id="myGrid" style="height: 100%;"></div>
-        ${getDataViewerColumnPanelHtml()}
-    </div>
-    <script>${getViewerSessionScript()}</script>
-</body>
-</html>
-`;
+    const codicons = webview.asWebviewUri(Uri.file(path.join(resources, 'codicon.css'))).toString();
+    const pageSize = config().get<number>('session.data.pageSize', 0);
+    const documentGeneration = ++documentGenerationRevision;
+    documentGenerations.set(webview, documentGeneration);
+    const gridScript = webview
+        .asWebviewUri(Uri.file(path.join(resources, 'ag-grid-community.min.noStyle.js')))
+        .toString();
+    return tableViewerDocument(
+        title,
+        documentGeneration,
+        codicons,
+        gridScript,
+        pageSize,
+        sessionHtml,
+        refreshable,
+        tracking,
+    );
 }
 
 export function getListHtml(
@@ -3737,61 +2581,21 @@ export function getListHtml(
     sessionId: string | null = null,
     refreshable = false,
     tracking?: JdvTracking,
+    resources = resDir,
 ): string {
     const documentGeneration = ++documentGenerationRevision;
     documentGenerations.set(webview, documentGeneration);
-    const codicons = webview.asWebviewUri(Uri.file(path.join(resDir, 'codicon.css'))).toString();
+    const codicons = webview.asWebviewUri(Uri.file(path.join(resources, 'codicon.css'))).toString();
 
-    return `
-<!doctype HTML>
-<html>
-<head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${escapeHtml(title)}</title>
-    <link rel="stylesheet" href="${codicons}">
-    <style>
-    body {
-        margin: 0;
-        height: 100vh;
-        display: flex;
-        flex-direction: column;
-        overflow: hidden;
-        color: var(--vscode-foreground);
-        background-color: var(--vscode-editor-background);
-        font-family: var(--vscode-font-family);
-        font-size: var(--vscode-font-size);
-    }
-    ${listViewerStyle}
-    </style>
-</head>
-<body class="r-list-viewer">
-    <div class="navigation">
-        <button id="back" class="back" title="Back" aria-label="Back" disabled><span class="codicon codicon-arrow-left" aria-hidden="true"></span>Back</button>
-        <nav id="breadcrumbs" class="breadcrumbs" aria-label="Object path"></nav>
-        <button id="reset" class="reset" title="Reset to initial view" aria-label="Reset to initial view"><span class="codicon codicon-discard" aria-hidden="true"></span>Reset</button>
-        ${refreshable ? '<button id="refresh" class="refresh" title="Rebuild this view from the current value of the R object" aria-label="Refresh"><span class="codicon codicon-refresh" aria-hidden="true"></span>Refresh</button>' : ''}
-        ${tracking ? '<button id="follow" class="follow" aria-pressed="false" aria-label="Follow"><span class="codicon codicon-eye" aria-hidden="true"></span>Follow</button>' : ''}
-        ${getViewerSessionHtml(sessionId)}
-    </div>
-    <div id="navigation-status" class="navigation-status" role="status"></div>
-    <div id="list" class="list"></div>
-    <script>
-    ${getListViewerScript(
+    return listViewerDocument(
+        title,
         documentGeneration,
-        navigation ?? {
-            title,
-            path: [],
-            breadcrumbs: [{ label: title, path: [] }],
-        },
+        codicons,
+        navigation,
+        getViewerSessionHtml(sessionId),
         refreshable,
         tracking,
-    )}
-    ${getViewerSessionScript()}
-    </script>
-</body>
-</html>
-`;
+    );
 }
 
 import * as rstudioapi from './rstudioapi';
@@ -4087,6 +2891,14 @@ async function prepareNativeJdv(
     }
 }
 
+function unsupportedSessProtocol(protocolVersion: unknown): string {
+    const found = protocolVersion === undefined ? 'missing' : JSON.stringify(protocolVersion);
+    return (
+        `Cannot attach R session: unsupported sess protocol version ${found}; this extension requires protocol version ${SESS_PROTOCOL_VERSION}. ` +
+        'Restart R terminals that VS Code started; in other R consoles, update sess to a version that supports this protocol.'
+    );
+}
+
 async function handleAttach(message: Record<string, unknown>, socket: IpcSocket) {
     if (!isLiveSessionSocket(socket)) {
         socket.destroy();
@@ -4097,6 +2909,21 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
         void window.showErrorMessage(reason);
     };
     const id = message.id;
+    const legacyParams =
+        message.params && typeof message.params === 'object' && !Array.isArray(message.params)
+            ? (message.params as Record<string, unknown>)
+            : undefined;
+    if (
+        message.jsonrpc === '2.0' &&
+        id === undefined &&
+        legacyParams?.protocol_version !== undefined &&
+        legacyParams.protocol_version !== SESS_PROTOCOL_VERSION
+    ) {
+        // sess before protocol 3 sends attach as a notification without an id;
+        // tell its user how to recover instead of reporting a malformed request.
+        reject(unsupportedSessProtocol(legacyParams.protocol_version));
+        return;
+    }
     if (message.jsonrpc !== '2.0' || !isSessRequestId(id)) {
         reject('Cannot attach R session: expected a JSON-RPC 2.0 request with an id.');
         return;
@@ -4135,10 +2962,7 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
     }
     const autoActivate = autoActivateValue !== false;
     if (protocolVersion !== SESS_PROTOCOL_VERSION) {
-        const found = protocolVersion === undefined ? 'missing' : JSON.stringify(protocolVersion);
-        reject(
-            `Cannot attach R session: unsupported sess protocol version ${found}; this extension requires protocol version ${SESS_PROTOCOL_VERSION}.`,
-        );
+        reject(unsupportedSessProtocol(protocolVersion));
         return;
     }
     if (!sessionId) {
@@ -4238,6 +3062,7 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
     session.connectionId = connectionId;
     session.attachmentId = attachmentId;
     session.rVer = String(params.version);
+    session.jdv = params.jdv === true;
     session.pid = rPid;
     session.info = (params.info as SessionInfo | undefined) ?? {
         version: session.rVer,
@@ -4464,52 +3289,12 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
                             getViewerSessionContext(socket._sessionId ?? null),
                         );
                     } else {
-                        await showDataView('object', 'txt', title, url, String(viewColumn));
+                        await commands.executeCommand('vscode.open', Uri.file(url), {
+                            preserveFocus: true,
+                            preview: true,
+                            viewColumn: ViewColumn[String(viewColumn) as keyof typeof ViewColumn],
+                        });
                     }
-                }
-            }
-            break;
-        }
-        case 'dataview': {
-            // R's deparse() can return several title lines. Preserve the
-            // comma-separated title previously produced by String(array).
-            const title =
-                typeof params.title === 'string'
-                    ? params.title
-                    : Array.isArray(params.title) &&
-                        params.title.every((line: unknown) => typeof line === 'string')
-                      ? params.title.join(',')
-                      : undefined;
-            if (
-                typeof params.source === 'string' &&
-                params.source &&
-                typeof params.type === 'string' &&
-                params.type &&
-                title &&
-                (params.file === undefined ||
-                    params.file === null ||
-                    typeof params.file === 'string') &&
-                (params.view_id === undefined ||
-                    params.view_id === null ||
-                    typeof params.view_id === 'string')
-            ) {
-                const viewColumnConfig =
-                    config().get<Record<string, string>>('session.viewers.viewColumn') ?? {};
-                const viewer = viewColumnConfig['view'] ?? 'Two';
-                if (viewer !== 'Disable') {
-                    await showDataView(
-                        params.source,
-                        params.type,
-                        title,
-                        params.file ?? '',
-                        viewer,
-                        params.view_id || undefined,
-                        params.navigation as ListViewNavigation | undefined,
-                        socket._sessionId ?? null,
-                        typeof params.state_generation === 'number'
-                            ? params.state_generation
-                            : undefined,
-                    );
                 }
             }
             break;
@@ -4692,7 +3477,7 @@ export async function cleanupSession(sessionId: string, closingSocket?: IpcSocke
 export async function sessionRequest(
     data: Record<string, unknown>,
     target: Session | string | null | undefined = activeSession,
-    options: RpcRequestOptions = {},
+    options: RpcRequestOptions & { throwOnError?: boolean } = {},
 ): Promise<unknown> {
     try {
         const owner = typeof target === 'string' ? sessions.get(target) : target;
@@ -4708,6 +3493,9 @@ export async function sessionRequest(
         }
         return await rpc.request(data, options);
     } catch (error) {
+        if (options.throwOnError) {
+            throw error;
+        }
         if (error instanceof Error && error.name === 'AbortError') {
             return undefined;
         }

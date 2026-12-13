@@ -286,11 +286,10 @@ exports.run = async (api) => {
                     const document = await vscode.workspace.openTextDocument({ language: 'r', content: 'revived' });
                     await vscode.window.showTextDocument(document);
                     await until(() => extension.isActive, 'R file did not activate vscode-R');
-                    // A backed-off R terminal can take eight seconds to announce a fresh
-                    // retry and another eight to connect to the replacement endpoint.
-                    // Windows also resolves the wrapper PID before publishing that endpoint.
+                    // A fresh retry and the Windows process-tree lookup can each take
+                    // several seconds. R checks the republished file on its next retry.
                     await until(() => fs.existsSync(discovery),
-                        `The editor did not republish the discovery file for revived R terminal ${terminalPid}: ${discovery}`, 30000);
+                        `VS Code did not republish the discovery file for revived R terminal ${terminalPid}: ${discovery}`, 45000);
                     await until(() => extension.exports.session.getSessionReference(sessionId),
                         `Revived R terminal ${terminalPid} did not attach R process ${pid} through ${discovery}`);
                     terminal.sendText('revivedTable <- data.frame(x = 1)');

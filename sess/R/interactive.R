@@ -1,15 +1,3 @@
-# Rich events use pure R IPC; small stdout markers preserve console ordering.
-.interactive_event_json <- function(type, data) {
-  id <- .sess_env$interactive_id
-  as.character(jsonlite::toJSON(
-    c(list(type = type, executionId = if (is.null(id)) "" else id), data),
-    auto_unbox = TRUE,
-    null = "null",
-    na = "null",
-    digits = NA
-  ))
-}
-
 .interactive_event <- function(type, data = list()) {
   if (!identical(.sess_env$interactive_pid, Sys.getpid())) {
     return(invisible(NULL))
@@ -147,6 +135,7 @@
 #' @param managed Whether the agent owns the arf process and its output pipes.
 #' @keywords internal
 interactive_start <- function(config, managed = FALSE) {
+  .jdv_load_available()
   if (isTRUE(.sess_env$interactive_connected)) {
     stop("This R process already belongs to an Interactive agent")
   }
@@ -261,7 +250,8 @@ interactive_start <- function(config, managed = FALSE) {
       rPath = file.path(R.home("bin"), if (.Platform$OS.type == "windows") "R.exe" else "R"),
       libraryPaths = as.list(.libPaths()),
       sessionId = .session_id(),
-      nativeConsole = FALSE
+      nativeConsole = FALSE,
+      jdv = .jdv_supported()
     )
   )
   invisible(NULL)
@@ -273,7 +263,7 @@ interactive_start <- function(config, managed = FALSE) {
 #' @param code R code to evaluate in the global environment.
 #' @param source Optional source-location metadata.
 #' @keywords internal
-interactive_execute <- function(id, code, source = NULL) {
+interactive_execute <- function(id, code, source = NULL, jdv_revision = NULL) {
   .sess_env$interactive_skip_task <- TRUE
   if (!isTRUE(.sess_env$interactive_connected)) {
     stop("No Interactive agent connected")
@@ -287,15 +277,22 @@ interactive_execute <- function(id, code, source = NULL) {
   if (exists(id, envir = .sess_env$interactive_seen, inherits = FALSE)) {
     stop("Execution identifier already evaluated; query the agent for its result")
   }
+  if (
+    !is.null(jdv_revision) &&
+      (!is.numeric(jdv_revision) || length(jdv_revision) != 1L || is.na(jdv_revision))
+  ) {
+    stop("Invalid jdv route revision")
+  }
   assign(id, TRUE, envir = .sess_env$interactive_seen)
   .sess_env$interactive_id <- id
+  # A viewer opened by this code needs the route the agent expected when it
+  # dispatched the code, or a later one; see .jdv_route_address().
+  .sess_env$interactive_jdv_revision <- jdv_revision
   .sess_env$interactive_plot_groups <- integer()
   on.exit(
     {
-      # Live full-table viewers must discard cached filter/sort indices after code
-      # may have edited their data by reference (including failed executions).
-      .sess_env$dataview_revision <- (.sess_env$dataview_revision %||% 0) + 1
       .sess_env$interactive_id <- NULL
+      .sess_env$interactive_jdv_revision <- NULL
       .interactive_plot_context()
     },
     add = TRUE
@@ -455,190 +452,8 @@ interactive_execute <- function(id, code, source = NULL) {
   }
 }
 
-# jdv handles back the inline table and list previews ------------------------
-#
-# Each table or list output holds one registry-free jdv handle (no viewer slot,
-# no notifications). The agent sends the descriptor and the first page to the
-# extension, which pages, sorts, filters and explores through `jdv_handle_request`
-# inspections. Handles are closed when the output is cleared, the registry
-# exceeds its bound, or the Interactive bridge stops; jdv also closes
-# unreachable handles. Without a supported jdv (or with
-# options(sess.dataviewer = "sess")) the previous dataview registry serves the
-# same outputs.
-
-.interactive_handle_limit <- 64L
-.interactive_page_bytes <- 256L * 1024L
-# Leave 512 KiB for adapter normalization and agent event metadata.
-.interactive_preview_bytes <- 1536L * 1024L
-
-.interactive_jdv_usable <- function() {
-  !identical(getOption("sess.dataviewer", "auto"), "sess") && .jdv_supported()
-}
-
-.interactive_handle_store <- function() {
-  if (is.null(.sess_env$interactive_handles)) {
-    .sess_env$interactive_handles <- new.env(parent = emptyenv())
-    .sess_env$interactive_handle_order <- character()
-    .sess_env$interactive_handle_seq <- 0L
-  }
-  .sess_env$interactive_handles
-}
-
-.interactive_handle_close <- function(id) {
-  store <- .interactive_handle_store()
-  if (is.character(id) && length(id) == 1L && exists(id, envir = store, inherits = FALSE)) {
-    entry <- get(id, envir = store, inherits = FALSE)
-    rm(list = id, envir = store)
-    .sess_env$interactive_handle_order <- setdiff(.sess_env$interactive_handle_order, id)
-    try(jdv::jdv_handle_close(entry$handle), silent = TRUE)
-  }
-  invisible(NULL)
-}
-
-.interactive_handle_close_all <- function() {
-  for (id in .sess_env$interactive_handle_order) {
-    .interactive_handle_close(id)
-  }
-  invisible(NULL)
-}
-
-.interactive_handle_entry <- function(id) {
-  store <- .interactive_handle_store()
-  if (!is.character(id) || length(id) != 1L || !exists(id, envir = store, inherits = FALSE)) {
-    stop("This output's data is no longer available. Run its code again.")
-  }
-  get(id, envir = store, inherits = FALSE)
-}
-
-# Capture `value` and read its descriptor and preview pages. Returns NULL, leaving no
-# handle behind, when jdv cannot represent the value; the caller then uses the
-# dataview registry.
-.interactive_handle_preview <- function(value, kind, data = list()) {
-  if (!.interactive_jdv_usable()) {
-    return(NULL)
-  }
-  handle <- NULL
-  tryCatch(
-    {
-      handle <- jdv::jdv_handle(value, mode = "paged")
-      descriptor <- jdv::jdv_handle_descriptor(handle, max_bytes = .interactive_page_bytes)
-      .interactive_handle_store()
-      id <- paste0("h", .sess_env$interactive_handle_seq + 1L)
-      page <- if (kind == "table") {
-        fits <- function(pages) {
-          event <- c(list(kind = kind, handleId = id, descriptor = descriptor, page = pages), data)
-          bytes <- nchar(.interactive_event_json("display", event), type = "bytes")
-          bytes <= .interactive_preview_bytes
-        }
-        # Preserve the table and viewer control when the printed fallback is too large.
-        if (!fits(character())) {
-          data$printedText <- NULL
-        }
-        pages <- character()
-        offset <- 0L
-        repeat {
-          next_page <- jdv::jdv_handle_request(
-            handle,
-            "grid/rows",
-            list(offset = offset, limit = 20L - offset),
-            max_bytes = .interactive_page_bytes
-          )
-          if (!fits(c(pages, next_page))) {
-            break
-          }
-          pages <- c(pages, next_page)
-          parsed <- jsonlite::fromJSON(next_page, simplifyVector = FALSE)
-          returned <- length(parsed$data$source_row)
-          offset <- offset + returned
-          if (returned == 0L || offset >= parsed$total || offset >= 20L) break
-        }
-        pages
-      } else {
-        jdv::jdv_handle_request(
-          handle,
-          "object/children",
-          list(path = list(), offset = 0L, limit = 200L, attributes = FALSE),
-          max_bytes = .interactive_page_bytes
-        )
-      }
-      store <- .interactive_handle_store()
-      .sess_env$interactive_handle_seq <- .sess_env$interactive_handle_seq + 1L
-      id <- paste0("h", .sess_env$interactive_handle_seq)
-      assign(id, list(handle = handle), envir = store)
-      .sess_env$interactive_handle_order <- c(.sess_env$interactive_handle_order, id)
-      while (length(.sess_env$interactive_handle_order) > .interactive_handle_limit) {
-        .interactive_handle_close(.sess_env$interactive_handle_order[[1L]])
-      }
-      c(list(handleId = id, descriptor = descriptor, page = page), data)
-    },
-    error = function(e) {
-      if (!is.null(handle)) try(jdv::jdv_handle_close(handle), silent = TRUE)
-      NULL
-    }
-  )
-}
-
-handle_jdv_request <- function(params) {
-  entry <- .interactive_handle_entry(params$handle_id)
-  method <- params$method
-  if (!identical(method, "grid/rows") && !identical(method, "object/children")) {
-    stop("Unsupported jdv handle method")
-  }
-  max_bytes <- suppressWarnings(as.integer(params$max_bytes %||% .interactive_page_bytes))
-  if (is.na(max_bytes) || max_bytes < 1L) {
-    max_bytes <- .interactive_page_bytes
-  }
-  list(
-    json = jdv::jdv_handle_request(
-      entry$handle,
-      method,
-      params$params %||% list(),
-      max_bytes = max_bytes
-    )
-  )
-}
-
-handle_jdv_handle_close <- function(params) {
-  .interactive_handle_close(params$handle_id)
-  TRUE
-}
-
-# Register the captured value without invoking R subsetting methods or forcing
-# bindings. A temporary child is released even when registration fails; the view
-# itself has an independent lifetime.
-.jdv_show_handle <- function(handle, path, title_key, address = NULL) {
-  .jdv_show_registered(
-    function() {
-      if (length(path)) {
-        handle <- jdv::jdv_handle_open(handle, path, mode = "paged")
-        on.exit(jdv::jdv_handle_close(handle), add = TRUE)
-      }
-      # NULL would reuse the handle's title, hence refresh an unrelated view. The
-      # handle API requires an explicit unique title for an untitled independent view.
-      title <- if (nzchar(title_key)) title_key else basename(tempfile("Interactive output "))
-      jdv::jdv_handle_register(handle, title = title, mode = "paged")
-    },
-    address
-  )
-}
-
-# Show the output's value, or the element at `path`, in the Data Viewer panel by
-# registering it through the stage A jdv connection. Returns FALSE when the panel
-# cannot be opened.
-handle_jdv_open_viewer <- function(params) {
-  entry <- .interactive_handle_entry(params$handle_id)
-  title <- params$title
-  address <- params$address
-  .jdv_show_handle(
-    entry$handle,
-    params$path %||% list(),
-    if (is.character(title) && length(title) == 1L && !is.na(title)) title else "",
-    address = if (is.character(address) && length(address) == 1L) address
-  )
-}
-
 .interactive_rich_value <- function(value) {
-  if (.interactive_viewer_value(value, .interactive_handle_preview)) {
+  if (.interactive_viewer_value(value)) {
     return(TRUE)
   }
   if (inherits(value, "htmlwidget") && requireNamespace("htmlwidgets", quietly = TRUE)) {

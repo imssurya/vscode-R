@@ -25,6 +25,7 @@ export class WebRBackend implements SessionBackend {
     private readonly listeners = new Set<(event: BackendEvent) => void>();
     private console?: WebRConsole;
     private current?: string;
+    private readonly pendingViewers: Record<string, unknown>[] = [];
     private inputId = 0;
     private stopped = false;
     private readonly packages: DesktopWebRPackageStore;
@@ -134,8 +135,14 @@ export class WebRBackend implements SessionBackend {
                     data: { inputId: ++this.inputId, prompt: event.prompt },
                 });
                 break;
-            case 'display':
             case 'viewer':
+                this.pendingViewers.push(event.data);
+                // The worker retains at most 64 handles.
+                if (this.pendingViewers.length > 64) {
+                    this.pendingViewers.shift();
+                }
+                break;
+            case 'display':
                 this.emit({ ...event, executionId });
                 break;
             case 'widget':
@@ -181,9 +188,14 @@ export class WebRBackend implements SessionBackend {
                         this.current = undefined;
                         if (!this.stopped) {
                             this.emit({ type: 'finished', executionId: submission.id, state });
+                            // Open panels after R returns to the prompt so their first requests can run.
+                            for (const params of this.pendingViewers.splice(0)) {
+                                this.emit({ type: 'notification', method: 'webR/view', params });
+                            }
                         }
                     },
                     (error: unknown) => {
+                        this.pendingViewers.length = 0;
                         this.current = undefined;
                         if (!submitted) {
                             reject(new DispatchNotSentError(String(error)));
