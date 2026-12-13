@@ -60,8 +60,6 @@
 }
 
 .workspace_update_task_callback <- function(..., schedule = later::later) {
-  # An attached arf terminal can edit the same object outside Interactive cells.
-  .sess_env$dataview_revision <- (.sess_env$dataview_revision %||% 0) + 1
   .defer_runtime_notification("workspace_updated", schedule)
 }
 
@@ -104,13 +102,16 @@ runtime_start <- function(
     add = TRUE
   )
 
-  # 1. Override View() to serve table data via paged RPC.
   .sess_env$runtime_start_phase <- "view"
-  if (is.null(.sess_env$dataview_registry)) {
-    .runtime_set_field("dataview_registry", new.env(parent = emptyenv()))
+  if (.jdv_supported()) {
+    show_jdv <- function(x, title = deparse(substitute(x))) {
+      binding <- .jdv_track_binding(substitute(x), parent.frame())
+      title <- paste(as.character(title), collapse = "\n")
+      .jdv_show(x, title, binding)
+      invisible(NULL)
+    }
+    .runtime_rebind("View", show_jdv, ns = "utils")
   }
-
-  .runtime_rebind("View", show_dataview, ns = "utils")
 
   # 2. Browser & Webview Options
   .sess_env$runtime_start_phase <- "viewer-options"

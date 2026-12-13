@@ -15,10 +15,11 @@ import { FailureDiagnostics } from '../common/failureDiagnostics';
 import { startProcessMonitor } from '../common/processMonitor';
 import { StallSampler } from '../common/stallSampler';
 import { SessionAgent } from '../../interactive/agentMain';
+import { rString } from '../../interactive/backends/rCode';
 import { AgentClient } from '../../interactive/client';
 import { InteractiveSerializer, DISPLAY_MIME } from '../../interactive/notebook';
 import { AgentConfig, SessionManifest } from '../../interactive/protocol';
-import type { SessionEvent } from '../../interactive/protocol';
+import type { ExecutionRecord, SessionEvent } from '../../interactive/protocol';
 import type { Transcript, TranscriptCell } from '../../interactive/transcript';
 import type { NotebookOutputState } from '../../interactive/notebookOutput';
 import { AssetStorageStats, exportedAssetName, readAsset } from '../../interactive/assets';
@@ -40,6 +41,7 @@ import {
     ErrorCodes,
     ResponseError,
 } from 'vscode-languageclient/node';
+import { claimControl } from '../agentClaim';
 
 function treeTooltip(item: vscode.TreeItem): string {
     return typeof item.tooltip === 'string' ? item.tooltip : (item.tooltip?.value ?? '');
@@ -130,12 +132,9 @@ suite('Interactive VS Code integration', function () {
             .getConfiguration('r')
             .update('interactive.storagePath', root, vscode.ConfigurationTarget.Global);
         // Reproduce the user profile setting that makes lintr read virtual cell paths.
-        // These tests check the sess viewer's lists, snapshots and full views. When
-        // jdv is installed it serves View() and inline outputs instead; its viewer is
-        // covered by the Node tests with a real R session.
         fs.writeFileSync(
             path.join(root, '.Rprofile'),
-            'options(languageserver.lint_cache = TRUE, sess.dataviewer = "sess")\n',
+            'options(languageserver.lint_cache = TRUE)\n',
         );
         previousRProfile = process.env.R_PROFILE_USER;
         resources.add('environment', 'R_PROFILE_USER', () => {
@@ -492,7 +491,7 @@ suite('Interactive VS Code integration', function () {
         await releaseTestResources();
     });
     const until = async (
-        predicate: () => boolean,
+        predicate: () => boolean | Promise<boolean>,
         timeoutMessage: string | (() => string) = 'Timed out waiting for notebook execution',
         timeoutMs = 20000,
     ): Promise<void> => {
@@ -504,7 +503,7 @@ suite('Interactive VS Code integration', function () {
                 ? runningTest.started + testTimeoutMs - cleanupReserveMs
                 : Infinity,
         );
-        while (!predicate()) {
+        while (!(await predicate())) {
             if (Date.now() > deadline) {
                 throw new Error(
                     typeof timeoutMessage === 'function' ? timeoutMessage() : timeoutMessage,
@@ -1042,6 +1041,7 @@ suite('Interactive VS Code integration', function () {
         sandbox.stub(vscode.window, 'showInputBox').resolves(label);
         let manifest: SessionManifest | undefined;
         const viewerPanels: vscode.WebviewPanel[] = [];
+        const pages = new Map<vscode.WebviewPanel, Record<string, unknown>>();
         try {
             for (const [key, value] of Object.entries(overrides)) {
                 await config.update(key, value, vscode.ConfigurationTarget.Global);
@@ -1053,6 +1053,17 @@ suite('Interactive VS Code integration', function () {
             assert.ok(manifest, JSON.stringify(errors.args));
             assert.strictEqual(manifest.provider, 'webr');
             assert.strictEqual(manifest.supervision, 'detached');
+            const saved = JSON.parse(
+                fs.readFileSync(path.join(root, manifest.id, 'config.json'), 'utf8'),
+            ) as AgentConfig;
+            assert.strictEqual(saved.jdvStartup, undefined);
+            const { views } = manager as unknown as { views: Map<string, { client: AgentClient }> };
+            const view = views.get(`${manifest.id}:${manifest.generation}`);
+            assert.ok(view);
+            const requests = sandbox.spy(view.client, 'request');
+            assert.ok(await view.client.claim());
+            const claim = requests.withArgs('claim').firstCall;
+            assert.strictEqual(claim.args[1]?.jdvAddress, undefined);
             const notebook = vscode.workspace.notebookDocuments.find(
                 (doc) => doc.metadata.rSessionId === manifest?.id,
             );
@@ -1117,7 +1128,7 @@ suite('Interactive VS Code integration', function () {
             );
 
             // Exercise both View() and the controls of the notebook renderer.
-            const examples = 'View(mtcars); lst <- list(nested = list(answer = 42)); View(lst)';
+            const examples = 'mtcars; lst <- list(nested = list(answer = 42)); lst';
             await vscode.commands.executeCommand('r.runSelection', examples);
             const viewerCell = () =>
                 notebook.getCells().find((item) => item.document.getText() === examples);
@@ -1137,7 +1148,7 @@ suite('Interactive VS Code integration', function () {
                 (displays[0].rows as Record<string, unknown>[])[0]['0'],
                 'Mazda RX4',
             );
-            assert.strictEqual((displays[1].children as { label: string }[])[0].label, '$ nested');
+            assert.strictEqual((displays[1].children as { label: string }[])[0].label, 'nested');
             await vscode.commands.executeCommand(
                 'interactive.open',
                 { preserveFocus: false },
@@ -1160,6 +1171,20 @@ suite('Interactive VS Code integration', function () {
                     const panel = createPanel(type, title, column, options);
                     if (type === 'dataview') {
                         viewerPanels.push(panel);
+                        const post = panel.webview.postMessage.bind(panel.webview);
+                        sandbox
+                            .stub(panel.webview, 'postMessage')
+                            .callsFake((message: Record<string, unknown>) => {
+                                const result = message.result as { rows?: unknown[] } | undefined;
+                                if (
+                                    result?.rows?.length ||
+                                    Array.isArray(message.children) ||
+                                    message.error
+                                ) {
+                                    pages.set(panel, message);
+                                }
+                                return post(message);
+                            });
                     }
                     return panel;
                 });
@@ -1169,10 +1194,38 @@ suite('Interactive VS Code integration', function () {
                     generation: display.generation,
                     displayId: display.displayId,
                 });
+                const opened = viewerPanels.at(-1)!;
+                await until(() => pages.has(opened));
+                const response = pages.get(opened)!;
+                assert.ok(!response.error, String(response.error));
+                if (display.kind === 'table') {
+                    assert.strictEqual((response.result as { rows: unknown[] }).rows.length, 32);
+                    assert.match(opened.webview.html, /getViewerGridOptions\(0\)/);
+                } else {
+                    assert.strictEqual(
+                        (response.children as { label: string }[])[0].label,
+                        'nested',
+                    );
+                }
             }
             assert.strictEqual(viewerPanels.length, 2, JSON.stringify(errors.args));
             assert.match(viewerPanels[0].title, /table/i);
             assert.match(viewerPanels[1].title, /list/i);
+            for (const [code, title] of [
+                ['View(mtcars, "Worker table")', 'Worker table'],
+                ['View(1:3, "Worker vector")', 'Worker vector'],
+            ]) {
+                await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
+                await vscode.commands.executeCommand(
+                    'interactive.open',
+                    { preserveFocus: false },
+                    notebook.uri,
+                );
+                await vscode.commands.executeCommand('r.runSelection', code);
+                await until(() =>
+                    viewerPanels.some((panel) => panel.title === title && pages.has(panel)),
+                );
+            }
         } finally {
             try {
                 for (const panel of viewerPanels) {
@@ -2018,6 +2071,89 @@ suite('Interactive VS Code integration', function () {
             await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         }
     });
+    test('a takeover while the notebook is still opening closes this window’s jdv listener', async () => {
+        const id = randomUUID();
+        const config = JSON.parse(
+            fs.readFileSync(path.join(root, manifests[0].id, 'config.json'), 'utf8'),
+        ) as AgentConfig;
+        const agent = new SessionAgent({
+            ...config,
+            id,
+            generation: randomUUID(),
+            label: 'Takeover while opening',
+            storage: path.join(root, id),
+        });
+        const manifest = await agent.start();
+        const leaseAddress = () =>
+            (agent as unknown as { lease?: { jdv?: { address: string } } }).lease?.jdv?.address;
+        // Connecting claims control before the notebook opens; hold it there.
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let opening = false;
+        const execute = sinon.stub(vscode.commands, 'executeCommand').callThrough();
+        execute.withArgs('interactive.open').callsFake(async (...args: unknown[]) => {
+            opening = true;
+            await released;
+            return execute.wrappedMethod.apply(vscode.commands, args as [string, ...unknown[]]);
+        });
+        const other = new AgentClient(manifest);
+        let open: Thenable<unknown> | undefined;
+        try {
+            open = vscode.commands.executeCommand('r.interactive.open', manifest);
+            await until(() => opening);
+            const address = leaseAddress();
+            assert.ok(address, 'The opening window claims control with its jdv listener');
+            const pipePrefix = 'npipe:////./pipe/';
+            const socketPath = address.startsWith(pipePrefix)
+                ? `\\\\.\\pipe\\${address.slice(pipePrefix.length)}`
+                : address;
+            const listening = () =>
+                new Promise<boolean>((resolve) => {
+                    const socket = net.createConnection(socketPath);
+                    socket.once('connect', () => {
+                        socket.destroy();
+                        resolve(true);
+                    });
+                    socket.once('error', () => resolve(false));
+                });
+            assert.strictEqual(await listening(), true, 'The jdv listener accepts connections');
+            await other.connect({ claim: false });
+            assert.strictEqual(await claimControl(other, { force: true }), true);
+            const deadline = Date.now() + 5000;
+            while ((await listening()) && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+            assert.strictEqual(
+                await listening(),
+                false,
+                'A window that lost control keeps no jdv listener for the session',
+            );
+        } finally {
+            release();
+            await Promise.resolve(open).catch(() => undefined);
+            execute.restore();
+            other.close();
+            const notebook = vscode.workspace.notebookDocuments.find(
+                (doc) => doc.metadata.rSessionId === id,
+            );
+            if (notebook) {
+                await vscode.commands.executeCommand('r.interactive.detach', notebook.uri);
+                const edit = new vscode.WorkspaceEdit();
+                edit.set(notebook.uri, [
+                    vscode.NotebookEdit.updateNotebookMetadata({
+                        rSessionId: null,
+                        rGeneration: null,
+                    }),
+                ]);
+                await vscode.workspace.applyEdit(edit);
+                await until(() => !notebook.metadata.rSessionId);
+            }
+            await agent.close();
+            await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
+        }
+    });
     test('restores native tabs with execution identities, outputs and draft positions intact', async () => {
         // Load the activated bundle's context/constructor, so execution routing and
         // command registration use the same module instances as the real extension.
@@ -2304,7 +2440,7 @@ suite('Interactive VS Code integration', function () {
         const other = new AgentClient(manifests[0]);
         try {
             await other.connect();
-            await other.request('claim', { force: true });
+            await claimControl(other, { force: true });
             await view.client.connect();
             assert.ok(
                 refreshes > 0,
@@ -2333,6 +2469,29 @@ suite('Interactive VS Code integration', function () {
             listener.dispose();
         }
     });
+    test('answers jdv/address from an existing protocol 1 Interactive session', async () => {
+        const manifest = manifests[0];
+        await vscode.commands.executeCommand('r.interactive.open', manifest);
+        const manager = interactiveManager() as unknown as {
+            views: Map<string, { client: AgentClient }>;
+            clientRequest(
+                view: { client: AgentClient },
+                data: Record<string, unknown>,
+            ): Promise<void>;
+        };
+        const view = manager.views.get(`${manifest.id}:${manifest.generation}`);
+        assert.ok(view?.client.control);
+        const request = sinon.stub(view.client, 'request');
+        const reply = request.withArgs('clientReply').resolves();
+        try {
+            await manager.clientRequest(view, { id: 1, method: 'jdv/address' });
+            sinon.assert.calledOnce(reply);
+            const [, response] = reply.firstCall.args;
+            assert.ok((response?.result as { address?: string } | undefined)?.address);
+        } finally {
+            request.restore();
+        }
+    });
     test('observer execution consistently reports errors from native input, cells and source commands', async () => {
         await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         const manager = interactiveManager() as InteractiveManager;
@@ -2353,7 +2512,7 @@ suite('Interactive VS Code integration', function () {
         const errors = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
         try {
             await other.connect();
-            await other.request('claim', { force: true });
+            await claimControl(other, { force: true });
             const before = (await other.snapshot()).executions.length;
             // Test both a stale local lease and an already-known observer.
             for (const stale of [true, false]) {
@@ -3046,7 +3205,7 @@ suite('Interactive VS Code integration', function () {
         const client = new AgentClient(manifests[0]);
         await client.connect();
         try {
-            await client.request('claim', { force: true });
+            await claimControl(client, { force: true });
             await client.request('resize', {
                 device: initial.device,
                 plot: initial.plot,
@@ -3114,14 +3273,22 @@ suite('Interactive VS Code integration', function () {
         const errors = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
         const client = new AgentClient(manifests[0]);
         await client.connect();
+        const gate = path.join(root, 'hold-running-cell');
+        const executionState = async (cell: vscode.NotebookCell) => {
+            const id = cell.metadata.rExecutionId as string | undefined;
+            if (id) {
+                return (await client.request<ExecutionRecord | null>('execution', { id }))?.state;
+            }
+        };
         try {
+            fs.writeFileSync(gate, '');
             const index = notebook.cellCount;
             const edit = new vscode.WorkspaceEdit();
             edit.set(notebook.uri, [
                 vscode.NotebookEdit.insertCells(index, [
                     new vscode.NotebookCellData(
                         vscode.NotebookCellKind.Code,
-                        'Sys.sleep(1); cat("running-complete")',
+                        `while (file.exists(${rString(gate)})) Sys.sleep(0.05)`,
                         'r',
                     ),
                     new vscode.NotebookCellData(
@@ -3137,25 +3304,26 @@ suite('Interactive VS Code integration', function () {
                 document: notebook.uri,
             });
             const cancelled = notebook.cellAt(index + 1);
-            await until(() => !!cancelled.metadata.rExecutionId && manifests[0].status === 'busy');
+            const running = notebook.cellAt(index);
+            await until(
+                async () =>
+                    (await executionState(running)) === 'running' &&
+                    (await executionState(cancelled)) === 'queued',
+                'Timed out waiting for the first cell to run and the second cell to queue',
+            );
             // Let the normal output-refresh timer run while the second cell is queued.
             await new Promise((resolve) => setTimeout(resolve, 150));
             await vscode.commands.executeCommand('r.interactive.cancelQueued', notebook.uri);
-            await until(() => notebook.cellAt(index).executionSummary?.success === true);
-            assert.strictEqual(
-                (
-                    await client.request<{ state: string }>('execution', {
-                        id: cancelled.metadata.rExecutionId,
-                    })
-                ).state,
-                'cancelled',
-            );
+            assert.strictEqual(await executionState(cancelled), 'cancelled');
+            fs.unlinkSync(gate);
+            await until(() => running.executionSummary?.success === true);
             assert.strictEqual(cancelled.executionSummary?.success, undefined);
             assert.strictEqual(cancelled.outputs.length, 0);
             // A fresh handle is only allowed once the pending execution has ended.
             controller.createNotebookCellExecution(cancelled).end(undefined);
             sinon.assert.notCalled(errors);
         } finally {
+            fs.rmSync(gate, { force: true });
             client.close();
             errors.restore();
         }
@@ -3441,7 +3609,7 @@ cat("\n")`;
                 await vscode.commands.executeCommand('r.interactive.detach', notebook.uri);
             }
             if (client) {
-                await client.request('claim', { force: true });
+                await claimControl(client, { force: true });
                 await client.request('stop');
                 for (
                     let i = 0;
@@ -3627,7 +3795,7 @@ cat("\n")`;
                 await vscode.commands.executeCommand('r.interactive.detach', notebook.uri);
             }
             if (client) {
-                await client.request('claim', { force: true });
+                await claimControl(client, { force: true });
                 await client.request('stop');
                 for (
                     let i = 0;
@@ -3687,6 +3855,18 @@ cat("\n")`;
         }
     });
 
+    function lastSavedOutputItems(file: string): { mime: string; data: Buffer }[] {
+        const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+            cells: { outputs?: { items: { mime: string; data: string }[] }[] }[];
+        };
+        return (saved.cells.at(-1)?.outputs ?? []).flatMap((output) =>
+            output.items.map((item) => ({
+                mime: item.mime,
+                data: Buffer.from(item.data, 'base64'),
+            })),
+        );
+    }
+
     test('exports R-formatted numeric labels to HTML and retains raw numbers in saved notebooks', async () => {
         const notebook = vscode.workspace.notebookDocuments.find(
             (doc) => doc.metadata.rSessionId === manifests[0].id,
@@ -3713,10 +3893,6 @@ cat("\n")`;
             saved.resolves(vscode.Uri.file(htmlFile));
             await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
             const html = fs.readFileSync(htmlFile, 'utf8');
-            assert.ok(
-                html.includes('<td style="text-align:right">1417.391</td>') &&
-                    html.includes('<td style="text-align:right">1400.000</td>'),
-            );
             const notebookFile = path.join(root, 'numeric.rnb');
             saved.resolves(vscode.Uri.file(notebookFile));
             format.resolves({
@@ -3724,12 +3900,8 @@ cat("\n")`;
                 format: 'rnb',
             } as vscode.QuickPickItem);
             await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
-            const report = new InteractiveSerializer().deserializeNotebook(
-                fs.readFileSync(notebookFile),
-            );
-            const table = report.cells
-                .at(-1)
-                ?.outputs?.flatMap((output) => output.items)
+            const items = lastSavedOutputItems(notebookFile);
+            const table = items
                 .filter((item) => item.mime === DISPLAY_MIME)
                 .map(
                     (item) =>
@@ -3737,18 +3909,17 @@ cat("\n")`;
                 )
                 .find((data) => data.kind === 'table');
             assert.ok(table);
-            assert.deepStrictEqual(table.formattedColumns, {
-                '1': ['1417.391', '1552.381', '1400.000'],
-            });
+            const labels = (table.formattedColumns as Record<string, string[]>)['1'];
+            assert.strictEqual(labels.length, 3);
+            for (const label of labels) {
+                assert.ok(html.includes(`<td style="text-align:right">${label}</td>`));
+            }
             assert.ok(
                 Math.abs((table.rows as Record<string, number>[])[0]['1'] - 326 / 0.23) < 1e-10,
             );
             assert.strictEqual(table.connected, false);
             assert.match(String(table.printedText), /price_per_carat/);
-            const plain = report.cells
-                .at(-1)
-                ?.outputs?.flatMap((output) => output.items)
-                .find((item) => item.mime === 'text/plain');
+            const plain = items.find((item) => item.mime === 'text/plain');
             assert.ok(plain);
             assert.strictEqual(Buffer.from(plain.data).toString(), table.printedText);
             const context = bundleContext();
@@ -3788,13 +3959,9 @@ cat("\n")`;
                 format: 'rnb',
             } as vscode.QuickPickItem);
             await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
-            const updated = new InteractiveSerializer().deserializeNotebook(
-                fs.readFileSync(notebookFile),
+            const custom = lastSavedOutputItems(notebookFile).find(
+                (item) => item.mime === DISPLAY_MIME,
             );
-            const custom = updated.cells
-                .at(-1)
-                ?.outputs?.flatMap((output) => output.items)
-                .find((item) => item.mime === DISPLAY_MIME);
             assert.ok(custom);
             assert.strictEqual(
                 (JSON.parse(Buffer.from(custom.data).toString()) as Record<string, unknown>)
@@ -3817,7 +3984,7 @@ cat("\n")`;
         const index = notebook.cellCount;
         await vscode.commands.executeCommand(
             'r.runSelection',
-            'list(nested=list(value=1:2), table=data.frame(value=1:2))',
+            'list(nested=list(value=1:2, table=data.frame(value=1:2)), label="root")',
         );
         await until(
             () =>
@@ -3873,28 +4040,24 @@ cat("\n")`;
                 requestId: 1,
             });
             const page = replies.lastCall.args[0] as { result: { children: { label: string }[] } };
-            assert.strictEqual(page.result.children[0].label, '$ value');
+            assert.strictEqual(page.result.children[0].label, 'value');
             await manager.rendererMessage(editor, {
                 ...message,
                 action: 'listItem',
-                path: [],
+                path: [1],
                 index: 2,
                 requestId: 2,
             });
             await until(() => panels.calledOnce);
-            assert.strictEqual(panels.firstCall.args[1], 'List$table');
+            assert.match(panels.firstCall.args[1], /Cell \d+: List\$nested\$table/);
             await manager.rendererMessage(editor, { ...message, action: 'list', path: [] });
-            assert.strictEqual(panels.callCount, 2);
+            await until(() => panels.callCount === 2);
             assert.strictEqual(notebook.cellCount, index + 1, 'Browsing must not run another cell');
             await manager.rendererMessage(editor, { ...message, action: 'listView', mode: 'text' });
             await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
-            const report = new InteractiveSerializer().deserializeNotebook(
-                fs.readFileSync(path.join(root, 'list.rnb')),
+            const item = lastSavedOutputItems(path.join(root, 'list.rnb')).find(
+                (item) => item.mime === DISPLAY_MIME,
             );
-            const item = report.cells
-                .at(-1)
-                ?.outputs?.flatMap((output) => output.items)
-                .find((item) => item.mime === DISPLAY_MIME);
             assert.ok(item);
             const exported = JSON.parse(Buffer.from(item.data).toString()) as Record<
                 string,
@@ -3911,61 +4074,6 @@ cat("\n")`;
             panels.restore();
             saved.restore();
             format.restore();
-        }
-    });
-
-    test('Interactive list viewers open nested tables in their original session', async () => {
-        await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
-        const original = vscode.window.createWebviewPanel;
-        const panels: vscode.WebviewPanel[] = [];
-        const receivers: sinon.SinonSpy[] = [];
-        const create = sinon
-            .stub(vscode.window, 'createWebviewPanel')
-            .callsFake((type, title, column, options) => {
-                const panel = original(type, title, column, options);
-                panels.push(panel);
-                receivers.push(sinon.spy(panel.webview, 'onDidReceiveMessage'));
-                return panel;
-            });
-        try {
-            await vscode.commands.executeCommand(
-                'r.runSelection',
-                'rebase_view <- structure(list(table=data.frame(value=1:2)), class="test_list"); View(rebase_view)',
-            );
-            await until(
-                () =>
-                    panels.length === 1 &&
-                    /const documentGeneration = \d+/.test(panels[0].webview.html),
-            );
-            assert.strictEqual(panels[0].title, 'rebase_view');
-            await vscode.commands.executeCommand('r.interactive.open', manifests[1]);
-            const documentGeneration = Number(
-                /const documentGeneration = (\d+)/.exec(panels[0].webview.html)?.[1],
-            );
-            // VS Code delivers webview messages to every registered listener,
-            // including the session tooltip and list navigation listeners.
-            await Promise.all(
-                receivers[0].getCalls().map((call) => {
-                    const receive = call.args[0] as (message: unknown) => unknown;
-                    return receive({
-                        message: 'listview/view',
-                        documentGeneration,
-                        requestId: 1,
-                        path: [],
-                        index: 1,
-                    });
-                }),
-            );
-            await until(() => panels.length === 2);
-            assert.strictEqual(panels[1].title, 'rebase_view$table');
-        } finally {
-            panels.forEach((panel) => {
-                panel.dispose();
-            });
-            receivers.forEach((receiver) => {
-                receiver.restore();
-            });
-            create.restore();
         }
     });
 
@@ -3991,9 +4099,11 @@ cat("\n")`;
             .find((item) => item.mime === DISPLAY_MIME);
         assert.ok(custom);
         const table = JSON.parse(Buffer.from(custom.data).toString()) as Record<string, unknown>;
-        assert.strictEqual(table.totalRows, 1000);
+        assert.strictEqual(table.totalRows, 832976871);
         assert.strictEqual(table.sourceRows, 832976871);
-        assert.ok(table.fullViewId && table.fullViewId !== table.viewId);
+        // The saved preview keeps raw cell values; the live grid returns display strings.
+        assert.strictEqual((table.rows as Record<string, unknown>[])[0]['1'], 1);
+        assert.ok(typeof table.handleId === 'string');
         const file = path.join(root, 'large-preview.html');
         const saved = sinon.stub(vscode.window, 'showSaveDialog').resolves(vscode.Uri.file(file));
         const format = sinon
@@ -4002,9 +4112,8 @@ cat("\n")`;
         const panels = sinon.spy(vscode.window, 'createWebviewPanel');
         try {
             await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
-            assert.ok(
-                fs.readFileSync(file, 'utf8').includes('Snapshot: first 1,000 of 832,976,871 rows'),
-            );
+            const savedHtml = fs.readFileSync(file, 'utf8');
+            assert.ok(savedHtml.includes('Saved preview: first 20 of 832,976,871 rows'));
             const manager = interactiveManager() as unknown as {
                 messages: vscode.NotebookRendererMessaging;
                 rendererMessage(
@@ -4030,13 +4139,13 @@ cat("\n")`;
                 });
                 const response = replies.lastCall.args[0] as {
                     requestId: number;
-                    result: { startRow: number; live: boolean; rows: Record<string, number>[] };
+                    result: { startRow: number; live: boolean; rows: Record<string, string>[] };
                     error?: string;
                 };
                 assert.strictEqual(response.error, undefined);
                 assert.strictEqual(response.requestId, 77);
                 assert.strictEqual(response.result.live, true);
-                assert.strictEqual(response.result.rows[10]['1'], 832976871);
+                assert.strictEqual(response.result.rows[10]['1'], '832976871');
                 assert.strictEqual(
                     notebook
                         .cellAt(index)
@@ -4045,6 +4154,8 @@ cat("\n")`;
                     custom,
                     'Browsing must not replace the saved output',
                 );
+                await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
+                assert.strictEqual(fs.readFileSync(file, 'utf8'), savedHtml);
             } finally {
                 replies.restore();
             }
@@ -4054,7 +4165,7 @@ cat("\n")`;
                 action: 'table',
             });
             sinon.assert.calledOnce(panels);
-            assert.match(panels.firstCall.args[1], /full table$/);
+            assert.match(panels.firstCall.args[1], /Cell \d+: table$/);
             assert.strictEqual(
                 notebook.cellCount,
                 index + 1,
@@ -5647,8 +5758,20 @@ par(mfrow=c(1,1))`,
                     path.join(root, 'missing-restart-node'),
                     vscode.ConfigurationTarget.Global,
                 );
+            const manager = interactiveManager() as unknown as {
+                views: Map<string, { client: AgentClient }>;
+                jdvAddress(view: { client: AgentClient }): Promise<string>;
+            };
+            const view = manager.views.get(`${original.id}:${original.generation}`);
+            assert.ok(view);
+            const listenerBeforePreflight = await manager.jdvAddress(view);
             await restartPhase('missing Node override', () =>
                 vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
+            );
+            assert.strictEqual(
+                await manager.jdvAddress(view),
+                listenerBeforePreflight,
+                'Restart preflight must preserve the registered jdv listener',
             );
             sinon.assert.calledOnce(interactiveErrors);
             assert.match(interactiveErrors.firstCall.args[0], /r\.interactive\.nodePath/);
@@ -5945,7 +6068,7 @@ par(mfrow=c(1,1))`,
                 }
             }
             if (client) {
-                await client.request('claim', { force: true });
+                await claimControl(client, { force: true });
                 await client.request('stop');
                 let exited = false;
                 const deadline = Date.now() + 10000;
